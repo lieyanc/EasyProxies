@@ -434,7 +434,7 @@ func (m *Manager) getNodesFilePath() string {
 	return filepath.Join(filepath.Dir(m.baseCfg.FilePath()), "nodes.txt")
 }
 
-// writeNodesToFile writes nodes to a file (one URI per line).
+// writeNodesToFile writes nodes to a file (one URI per line) atomically with 0600 permissions.
 func (m *Manager) writeNodesToFile(path string, nodes []config.NodeConfig) error {
 	lines := make([]string, 0, len(nodes))
 	for _, node := range nodes {
@@ -444,7 +444,7 @@ func (m *Manager) writeNodesToFile(path string, nodes []config.NodeConfig) error
 	if len(lines) > 0 {
 		content += "\n"
 	}
-	return os.WriteFile(path, []byte(content), 0o644)
+	return config.WriteFileAtomic(path, []byte(content), config.DefaultFilePerm)
 }
 
 func (m *Manager) initLastSubscriptionSnapshot() {

@@ -11,15 +11,10 @@ EXAMPLE_NODES="/app/nodes.example"
 CURRENT_UID=$(id -u 2>/dev/null || echo "10001")
 CURRENT_GID=$(id -g 2>/dev/null || echo "10001")
 
-# Auto-generate config.yaml if not exists
-if [ ! -f "$CONFIG_FILE" ]; then
-    cp "$EXAMPLE_CONFIG" "$CONFIG_FILE"
-    echo "[easy-proxies] Generated default config from $EXAMPLE_CONFIG"
-fi
-
-# Auto-create nodes.txt if not exists
+# Auto-create nodes.txt if not exists (config.yaml is self-released by easy-proxies with randomized passwords and 0600 permissions)
 if [ ! -f "$NODES_FILE" ]; then
     cp "$EXAMPLE_NODES" "$NODES_FILE"
+    chmod 600 "$NODES_FILE" 2>/dev/null || true
     echo "[easy-proxies] Generated default nodes.txt from $EXAMPLE_NODES"
 fi
 

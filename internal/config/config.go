@@ -84,11 +84,12 @@ func NormalizeExitIPProbeMode(mode string) (string, bool) {
 // UpdateConfig controls OTA update checks and release downloads.
 type UpdateConfig struct {
 	Enabled        bool          `yaml:"enabled" json:"enabled"`
-	Channel        string        `yaml:"channel" json:"channel"`                   // stable / dev
-	CheckInterval  time.Duration `yaml:"check_interval" json:"check_interval"`     // default 1h
-	ProxyBaseURL   string        `yaml:"proxy_base_url" json:"proxy_base_url"`     // deprecated compatibility field
-	Repo           string        `yaml:"repo" json:"repo"`                         // GitHub repo, owner/name
-	UseFastestNode bool          `yaml:"use_fastest_node" json:"use_fastest_node"` // route OTA traffic through lowest-latency node
+	Channel        string        `yaml:"channel" json:"channel"`                     // stable / dev
+	CheckInterval  time.Duration `yaml:"check_interval" json:"check_interval"`       // default 1h
+	Source         string        `yaml:"source" json:"source"`                       // github (default) / proxy
+	ProxyURL       string        `yaml:"proxy_url" json:"proxy_url"`                 // FireRepoDownloader base URL, default ""
+	Repo           string        `yaml:"repo" json:"repo"`                           // GitHub repo, owner/name
+	UseFastestNode bool          `yaml:"use_fastest_node" json:"use_fastest_node"`   // route OTA traffic through lowest-latency node
 }
 
 // ListenerConfig defines how the HTTP/SOCKS5 mixed proxy should listen for clients.
@@ -229,12 +230,28 @@ func (n *NodeConfig) NodeKey() string {
 	return n.URI
 }
 
-// Load reads YAML config from disk and applies defaults/validation.
+// Load reads YAML config from disk, auto-completes missing keys from the
+// embedded template (writing back atomically when possible), tightens file
+// permissions to 0600, and applies defaults/validation.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+
+	if updated, added, mergeErr := completeMissingKeys(data); mergeErr != nil {
+		log.Printf("config: warning: auto-complete missing keys failed: %v", mergeErr)
+	} else if len(added) > 0 {
+		data = updated
+		if writeErr := WriteFileAtomic(path, updated, DefaultFilePerm); writeErr != nil {
+			log.Printf("config: warning: completed missing keys (%s) in memory, but write-back to %s failed: %v",
+				strings.Join(added, ", "), path, writeErr)
+		} else {
+			log.Printf("config: auto-completed missing keys in %s: %s", path, strings.Join(added, ", "))
+		}
+	}
+	secureFilePermissions(path, DefaultFilePerm, "config file")
+
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
@@ -388,7 +405,9 @@ func (c *Config) normalize() error {
 	if c.GeoIP.ExitIPProbeInterval <= 0 {
 		c.GeoIP.ExitIPProbeInterval = c.Management.HealthCheckInterval
 	}
-	c.normalizeUpdateConfig()
+	if err := c.normalizeUpdateConfig(); err != nil {
+		return err
+	}
 
 	// Mark inline nodes with source
 	for idx := range c.Nodes {
@@ -626,7 +645,9 @@ func (c *Config) NormalizeWithPortMap(portMap map[string]uint16) error {
 	if c.GeoIP.ExitIPProbeInterval <= 0 {
 		c.GeoIP.ExitIPProbeInterval = c.Management.HealthCheckInterval
 	}
-	c.normalizeUpdateConfig()
+	if err := c.normalizeUpdateConfig(); err != nil {
+		return err
+	}
 
 	if len(c.Nodes) == 0 {
 		return errors.New("config.nodes cannot be empty")
@@ -717,7 +738,7 @@ func (c *Config) NormalizeWithPortMap(portMap map[string]uint16) error {
 	return nil
 }
 
-func (c *Config) normalizeUpdateConfig() {
+func (c *Config) normalizeUpdateConfig() error {
 	c.Update.Channel = strings.ToLower(strings.TrimSpace(c.Update.Channel))
 	if c.Update.Channel == "" {
 		c.Update.Channel = "stable"
@@ -728,11 +749,44 @@ func (c *Config) normalizeUpdateConfig() {
 	if c.Update.CheckInterval <= 0 {
 		c.Update.CheckInterval = time.Hour
 	}
-	c.Update.ProxyBaseURL = strings.TrimRight(strings.TrimSpace(c.Update.ProxyBaseURL), "/")
-	c.Update.Repo = strings.TrimSpace(c.Update.Repo)
+	c.Update.Source = strings.ToLower(strings.TrimSpace(c.Update.Source))
+	if c.Update.Source == "" {
+		c.Update.Source = "github"
+	}
+	c.Update.ProxyURL = strings.TrimRight(strings.TrimSpace(c.Update.ProxyURL), "/")
+	c.Update.Repo = strings.Trim(strings.TrimSpace(c.Update.Repo), "/")
 	if c.Update.Repo == "" {
 		c.Update.Repo = "lieyanc/easy-proxies"
 	}
+	return ValidateUpdateConfig(c.Update)
+}
+
+// ValidateUpdateConfig validates OTA source and proxy URL settings.
+func ValidateUpdateConfig(u UpdateConfig) error {
+	source := strings.ToLower(strings.TrimSpace(u.Source))
+	if source == "" {
+		source = "github"
+	}
+	switch source {
+	case "github", "proxy":
+	default:
+		return fmt.Errorf("unsupported update.source %q (use 'github' or 'proxy')", u.Source)
+	}
+	proxyURL := strings.TrimSpace(u.ProxyURL)
+	if source == "proxy" && proxyURL == "" {
+		return errors.New("update.proxy_url is required when update.source is 'proxy'")
+	}
+	if proxyURL != "" {
+		parsed, err := url.Parse(proxyURL)
+		if err != nil || parsed.Opaque != "" || parsed.Host == "" || parsed.Hostname() == "" ||
+			(parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return fmt.Errorf("update.proxy_url must be a valid http(s) URL")
+		}
+		if parsed.User != nil || parsed.Fragment != "" {
+			return fmt.Errorf("update.proxy_url must not contain credentials or a fragment")
+		}
+	}
+	return nil
 }
 
 func cleanStringList(values []string) []string {
@@ -1350,7 +1404,7 @@ func (c *Config) SetFilePath(path string) {
 	}
 }
 
-// writeNodesToFile writes nodes to a file (one URI per line) with file locking.
+// writeNodesToFile writes nodes to a file (one URI per line) atomically with file locking and 0600 permissions.
 func writeNodesToFile(path string, nodes []NodeConfig) error {
 	var lines []string
 	for _, node := range nodes {
@@ -1360,8 +1414,7 @@ func writeNodesToFile(path string, nodes []NodeConfig) error {
 	if len(lines) > 0 {
 		content += "\n"
 	}
-	// Use file locking for safe concurrent writes
-	return writeFileWithLock(path, []byte(content), 0o644)
+	return WriteFileAtomic(path, []byte(content), DefaultFilePerm)
 }
 
 // SaveNodes persists nodes to their appropriate locations based on source.
@@ -1429,8 +1482,8 @@ func (c *Config) SaveNodes() error {
 		if err != nil {
 			return fmt.Errorf("encode config: %w", err)
 		}
-		// Use file locking for safe concurrent writes
-		if err := writeFileWithLock(c.filePath, newData, 0o644); err != nil {
+		// Atomic write with exclusive locking and 0600 permissions
+		if err := WriteFileAtomic(c.filePath, newData, DefaultFilePerm); err != nil {
 			return fmt.Errorf("write config: %w", err)
 		}
 	}
@@ -1482,8 +1535,8 @@ func (c *Config) SaveSettings() error {
 		return fmt.Errorf("encode config: %w", err)
 	}
 
-	// Use file locking for safe concurrent writes
-	if err := writeFileWithLock(c.filePath, newData, 0o644); err != nil {
+	// Atomic write with exclusive locking and 0600 permissions
+	if err := WriteFileAtomic(c.filePath, newData, DefaultFilePerm); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 	return nil
@@ -1498,51 +1551,4 @@ func IsPortAvailable(address string, port uint16) bool {
 	}
 	_ = ln.Close()
 	return true
-}
-
-// writeFileWithLock writes data to a file with exclusive locking.
-func writeFileWithLock(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create directory: %w", err)
-		}
-	}
-
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, perm)
-	if err != nil {
-		return fmt.Errorf("open file: %w", err)
-	}
-	defer f.Close()
-
-	// Acquire exclusive lock
-	if err := lockFile(f); err != nil {
-		return fmt.Errorf("lock file: %w", err)
-	}
-	defer unlockFile(f)
-
-	if err := f.Truncate(0); err != nil {
-		return fmt.Errorf("truncate file: %w", err)
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("seek file: %w", err)
-	}
-	if err := f.Chmod(perm); err != nil {
-		return fmt.Errorf("chmod file: %w", err)
-	}
-
-	n, err := f.Write(data)
-	if err != nil {
-		return fmt.Errorf("write file: %w", err)
-	}
-	if n != len(data) {
-		return io.ErrShortWrite
-	}
-
-	// Ensure data is written to disk
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync file: %w", err)
-	}
-
-	return nil
 }

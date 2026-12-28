@@ -36,14 +36,16 @@ log:
 # enabled: 是否启用后台更新检查，默认 false
 # channel: stable（正式版，下载后自动应用）或 dev（固定 dev 预发布，下载后等待确认）
 # check_interval: 后台检查间隔，默认 1h
-# proxy_base_url: 已废弃；OTA 现在直接使用 GitHub Releases 下载地址
+# source: 更新源，github（直连 GitHub Releases，默认）或 proxy（FireRepoDownloader 代理镜像）
+# proxy_url: 当 source 为 proxy 时填写代理服务地址（默认留空）
 # repo: GitHub 仓库 owner/name
 # use_fastest_node: OTA 检查和下载是否走当前最低延迟节点，默认 false
 update:
   enabled: false
   channel: stable
   check_interval: 1h
-  proxy_base_url: ""
+  source: github
+  proxy_url: ""
   repo: lieyanc/easy-proxies
   use_fastest_node: false
 

@@ -22,7 +22,9 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       commit: ${{ steps.meta.outputs.commit }}
+      short_commit: ${{ steps.meta.outputs.short_commit }}
       build_time: ${{ steps.meta.outputs.build_time }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Resolve version metadata
         id: meta
@@ -32,16 +34,25 @@ jobs:
           BUILD_TIME="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
+            [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+              echo "release tag must be canonical vMAJOR.MINOR.PATCH" >&2
+              exit 1
+            }
+            RELEASE_TAG="${VERSION}"
           elif [[ "${GITHUB_REF}" == refs/heads/* ]]; then
             DATE="$(date -u +'%Y%m%d')"
             RUN_NUM="$(printf '%04d' "${GITHUB_RUN_NUMBER}")"
             VERSION="dev-${RUN_NUM}-${DATE}-${SHORT_SHA}"
+            RELEASE_TAG="dev"
           else
             VERSION="pr-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+            RELEASE_TAG=""
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "commit=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "commit=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_commit=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
   test:
     name: Test
@@ -129,6 +140,7 @@ jobs:
           go build -trimpath -tags "$BUILD_TAGS" -ldflags "$ldflags" \
             -o "dist/${bin}" ./cmd/easy-proxies
 
+          # TODO(ota-compat): retain per-file .sha256 during transition so legacy clients can still upgrade
           (
             cd dist
             sha256sum "${bin}" > "${bin}.sha256"
@@ -140,6 +152,8 @@ jobs:
           cp config.example.yaml "dist/${pkg}/config.yaml"
           cp nodes.example "dist/${pkg}/nodes.txt"
           tar -C dist -czf "dist/easy-proxies-${{ matrix.target }}.tar.gz" "${pkg}"
+
+          # TODO(ota-compat): retain per-archive .sha256 during transition
           (
             cd dist
             sha256sum "easy-proxies-${{ matrix.target }}.tar.gz" > "easy-proxies-${{ matrix.target }}.tar.gz.sha256"
@@ -173,6 +187,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -180,43 +200,166 @@ jobs:
           path: release
           merge-multiple: true
 
-      - name: Add version metadata
+      - name: Generate Conventional Commits release notes before moving dev tag
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
         run: |
           set -euo pipefail
-          cat > release/version.json <<EOF
-          {
-            "version": "${{ needs.meta.outputs.version }}",
-            "commit": "${{ needs.meta.outputs.commit }}",
-            "build_time": "${{ needs.meta.outputs.build_time }}",
-            "tag": "dev"
-          }
-          EOF
+          go run ./scripts/release-notes \
+            -channel dev \
+            -repo "$GITHUB_REPOSITORY" \
+            -version "$VERSION" \
+            -commit "$COMMIT" \
+            -base refs/tags/dev \
+            -build-time "$BUILD_TIME" \
+            > release-notes.md
 
-      - name: Refresh dev tag and prerelease
+      - name: Generate SHA256SUMS, version.json, and optional Ed25519 signatures
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          EXPECTED_ASSETS=(
+            easy-proxies-linux-amd64
+            easy-proxies-linux-amd64.tar.gz
+            easy-proxies-linux-arm64
+            easy-proxies-linux-arm64.tar.gz
+          )
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            [[ -f "release/$NAME" ]] || {
+              echo "missing expected release asset: $NAME" >&2
+              exit 1
+            }
+          done
+
+          (
+            cd release
+            sha256sum "${EXPECTED_ASSETS[@]}" > SHA256SUMS
+            sha256sum --check --status SHA256SUMS
+          )
+
+          # TODO(ota-compat): verify legacy per-file .sha256 match unified SHA256SUMS
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            [[ -f "release/${NAME}.sha256" ]] || {
+              echo "missing compat checksum file: ${NAME}.sha256" >&2
+              exit 1
+            }
+            (cd release && sha256sum --check --status "${NAME}.sha256")
+          done
+
+          ASSETS='{}'
+          while read -r DIGEST FILE_NAME EXTRA; do
+            [[ -n "${DIGEST:-}" ]] || continue
+            FILE_NAME="${FILE_NAME#\*}"
+            [[ "$DIGEST" =~ ^[0-9a-fA-F]{64}$ && -z "${EXTRA:-}" && -f "release/$FILE_NAME" ]] || {
+              echo "invalid SHA256SUMS line for ${FILE_NAME:-unknown}" >&2
+              exit 1
+            }
+            ASSETS="$(jq -cn --argjson assets "$ASSETS" --arg name "$FILE_NAME" --arg digest "${DIGEST,,}" '$assets + {($name):$digest}')"
+          done < release/SHA256SUMS
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg commit "$COMMIT" \
+            --arg build_time "$BUILD_TIME" \
+            --arg tag "dev" \
+            --argjson assets "$ASSETS" \
+            --rawfile release_notes release-notes.md \
+            '{version:$version,commit:$commit,build_time:$build_time,tag:$tag,assets:$assets,release_notes:$release_notes}' \
+            > release/version.json
+
+          EMBEDDED_PUBLIC_KEY="$(awk -F '"' '/signingPublicKeyHex =/{print $2; exit}' internal/updater/updater.go)"
+          if [[ -n "${UPDATE_SIGNING_KEY}" ]]; then
+            DERIVED_PUBLIC_KEY="$(go run ./scripts/sign -pubkey)"
+            [[ -n "$EMBEDDED_PUBLIC_KEY" && "$DERIVED_PUBLIC_KEY" == "$EMBEDDED_PUBLIC_KEY" ]] || {
+              echo "UPDATE_SIGNING_KEY does not match updater signingPublicKeyHex" >&2
+              exit 1
+            }
+            go run ./scripts/sign release/version.json release/SHA256SUMS
+            go run ./scripts/sign \
+              -verify-public-key "$EMBEDDED_PUBLIC_KEY" \
+              -verify-asset all \
+              -expected-tag dev \
+              -expected-commit "$COMMIT" \
+              release/version.json release/SHA256SUMS
+          else
+            echo "Publishing without Ed25519 signatures; clients will verify SHA256SUMS."
+            VERIFY_FLAGS=(-allow-unsigned -verify-asset all -expected-tag dev -expected-commit "$COMMIT")
+            if [[ -n "$EMBEDDED_PUBLIC_KEY" ]]; then
+              VERIFY_FLAGS+=(-verify-public-key "$EMBEDDED_PUBLIC_KEY")
+            fi
+            go run ./scripts/sign "${VERIFY_FLAGS[@]}" release/version.json release/SHA256SUMS
+          fi
+
+      - name: Refresh rolling dev tag and prerelease
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          gh release delete dev --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag || true
           git tag -f dev "${GITHUB_SHA}"
           git push --force origin refs/tags/dev
-          gh release create dev release/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "Dev Build #${GITHUB_RUN_NUMBER} (${{ needs.meta.outputs.commit }})" \
-            --notes "Dev build for ${GITHUB_SHA}" \
-            --prerelease \
-            --target "${GITHUB_SHA}" \
-            --latest=false
+          if gh release view dev --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            PREVIOUS_ASSETS="$(gh release view dev --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+            while IFS= read -r NAME; do
+              if [[ -n "$NAME" && ! -f "release/$NAME" ]]; then
+                gh release delete-asset dev "$NAME" --yes --repo "${GITHUB_REPOSITORY}"
+              fi
+            done <<< "$PREVIOUS_ASSETS"
+
+            # Upload binaries, archives, compat checksums, and SHA256SUMS before updating version.json.
+            gh release upload dev release/easy-proxies-* release/SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"
+            if [[ -f release/SHA256SUMS.sig ]]; then
+              gh release upload dev release/SHA256SUMS.sig --clobber --repo "${GITHUB_REPOSITORY}"
+            fi
+            if [[ -f release/version.json.sig ]]; then
+              gh release upload dev release/version.json.sig --clobber --repo "${GITHUB_REPOSITORY}"
+            fi
+            gh release upload dev release/version.json --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit dev \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Dev Build · ${VERSION}" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --target "${GITHUB_SHA}" \
+              --latest=false
+          else
+            gh release create dev release/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Dev Build · ${VERSION}" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --target "${GITHUB_SHA}" \
+              --latest=false
+          fi
 
   release-stable:
     name: Publish Stable Release
-    needs: build-binaries
+    needs:
+      - meta
+      - build-binaries
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -224,14 +367,111 @@ jobs:
           path: release
           merge-multiple: true
 
+      - name: Generate Conventional Commits release notes
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          go run ./scripts/release-notes \
+            -channel stable \
+            -repo "$GITHUB_REPOSITORY" \
+            -version "$VERSION" \
+            -commit "$COMMIT" \
+            -build-time "$BUILD_TIME" \
+            > release-notes.md
+
+      - name: Generate SHA256SUMS, version.json, and optional Ed25519 signatures
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
+          RELEASE_TAG: ${{ needs.meta.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          EXPECTED_ASSETS=(
+            easy-proxies-linux-amd64
+            easy-proxies-linux-amd64.tar.gz
+            easy-proxies-linux-arm64
+            easy-proxies-linux-arm64.tar.gz
+          )
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            [[ -f "release/$NAME" ]] || {
+              echo "missing expected release asset: $NAME" >&2
+              exit 1
+            }
+          done
+
+          (
+            cd release
+            sha256sum "${EXPECTED_ASSETS[@]}" > SHA256SUMS
+            sha256sum --check --status SHA256SUMS
+          )
+
+          # TODO(ota-compat): verify legacy per-file .sha256 match unified SHA256SUMS
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            [[ -f "release/${NAME}.sha256" ]] || {
+              echo "missing compat checksum file: ${NAME}.sha256" >&2
+              exit 1
+            }
+            (cd release && sha256sum --check --status "${NAME}.sha256")
+          done
+
+          ASSETS='{}'
+          while read -r DIGEST FILE_NAME EXTRA; do
+            [[ -n "${DIGEST:-}" ]] || continue
+            FILE_NAME="${FILE_NAME#\*}"
+            [[ "$DIGEST" =~ ^[0-9a-fA-F]{64}$ && -z "${EXTRA:-}" && -f "release/$FILE_NAME" ]] || {
+              echo "invalid SHA256SUMS line for ${FILE_NAME:-unknown}" >&2
+              exit 1
+            }
+            ASSETS="$(jq -cn --argjson assets "$ASSETS" --arg name "$FILE_NAME" --arg digest "${DIGEST,,}" '$assets + {($name):$digest}')"
+          done < release/SHA256SUMS
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg commit "$COMMIT" \
+            --arg build_time "$BUILD_TIME" \
+            --arg tag "$RELEASE_TAG" \
+            --argjson assets "$ASSETS" \
+            --rawfile release_notes release-notes.md \
+            '{version:$version,commit:$commit,build_time:$build_time,tag:$tag,assets:$assets,release_notes:$release_notes}' \
+            > release/version.json
+
+          EMBEDDED_PUBLIC_KEY="$(awk -F '"' '/signingPublicKeyHex =/{print $2; exit}' internal/updater/updater.go)"
+          if [[ -n "${UPDATE_SIGNING_KEY}" ]]; then
+            DERIVED_PUBLIC_KEY="$(go run ./scripts/sign -pubkey)"
+            [[ -n "$EMBEDDED_PUBLIC_KEY" && "$DERIVED_PUBLIC_KEY" == "$EMBEDDED_PUBLIC_KEY" ]] || {
+              echo "UPDATE_SIGNING_KEY does not match updater signingPublicKeyHex" >&2
+              exit 1
+            }
+            go run ./scripts/sign release/version.json release/SHA256SUMS
+            go run ./scripts/sign \
+              -verify-public-key "$EMBEDDED_PUBLIC_KEY" \
+              -verify-asset all \
+              -expected-tag "$RELEASE_TAG" \
+              release/version.json release/SHA256SUMS
+          else
+            echo "Publishing without Ed25519 signatures; clients will verify SHA256SUMS."
+            VERIFY_FLAGS=(-allow-unsigned -verify-asset all -expected-tag "$RELEASE_TAG")
+            if [[ -n "$EMBEDDED_PUBLIC_KEY" ]]; then
+              VERIFY_FLAGS+=(-verify-public-key "$EMBEDDED_PUBLIC_KEY")
+            fi
+            go run ./scripts/sign "${VERIFY_FLAGS[@]}" release/version.json release/SHA256SUMS
+          fi
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: Release ${{ github.ref_name }}
+          tag_name: ${{ needs.meta.outputs.release_tag }}
+          name: Release ${{ needs.meta.outputs.version }}
+          body_path: release-notes.md
           prerelease: false
-          generate_release_notes: true
+          generate_release_notes: false
           make_latest: true
+          fail_on_unmatched_files: true
           files: release/*
 
   docker-image:

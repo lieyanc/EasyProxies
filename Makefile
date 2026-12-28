@@ -56,10 +56,10 @@ install: build
 	install -d $(DESTDIR)$(INSTALL_DIR)
 	install -m755 $(BINARY_NAME) $(DESTDIR)$(INSTALL_DIR)/easy-proxies
 	@if [ ! -f "$(DESTDIR)$(INSTALL_DIR)/config.yaml" ]; then \
-		install -m644 config.example.yaml "$(DESTDIR)$(INSTALL_DIR)/config.yaml"; \
+		install -m600 config.example.yaml "$(DESTDIR)$(INSTALL_DIR)/config.yaml"; \
 	fi
 	@if [ ! -f "$(DESTDIR)$(INSTALL_DIR)/nodes.txt" ]; then \
-		install -m644 nodes.example "$(DESTDIR)$(INSTALL_DIR)/nodes.txt"; \
+		install -m600 nodes.example "$(DESTDIR)$(INSTALL_DIR)/nodes.txt"; \
 	fi
 	install -d $(DESTDIR)$(INSTALL_DIR)/logs
 

@@ -254,11 +254,11 @@ make install-systemd
 
 在 `config.yaml` 或 WebUI 设置页中启用 `update.enabled` 后，easy-proxies 可以从 GitHub Releases 自更新。
 
-- `stable` 通道检查最新正式版，下载并校验 SHA256 后自动应用。
-- `dev` 通道跟踪固定的 `dev` 预发布 tag；检查时直接从该 tag 的 release 下载地址读取 `version.json`，再下载校验二进制并等待 WebUI 或 `POST /api/update/apply` 确认。
-- OTA 使用裸二进制资产：`easy-proxies-linux-amd64` / `easy-proxies-linux-arm64`，并要求同时存在 `.sha256`。
-- OTA 下载直接使用 GitHub Releases 下载地址；`proxy_base_url` 仅保留用于兼容旧配置。
-- 可开启 `update.use_fastest_node`，让 OTA 检查和下载走当前最低延迟节点。
+- `stable` 通道直连 `releases/latest/download/version.json`（不依赖 GitHub REST API 限流配额），下载并校验 `SHA256SUMS`（及可选 Ed25519 签名）后自动应用。
+- `dev` 通道跟踪固定的 `dev` 预发布 tag；检查时直接读取 `releases/download/dev/version.json`，校验 `SHA256SUMS`（及可选 `.sig`）后等待 WebUI 或 `POST /api/update/apply` 确认。
+- `stable` 与 `dev` 均产出 `version.json`、统一单一 `SHA256SUMS`、Conventional Commits 更新说明，并在配置 `UPDATE_SIGNING_KEY` 时附带 Ed25519 `.sig`。
+- 支持 `update.source` 双源切换：`github`（默认直连）或 `proxy` 配合 `update.proxy_url`（兼容 FireRepoDownloader API，默认留空）。
+- 可开启 `update.use_fastest_node`，让 OTA 检查和下载走当前代理池最低延迟节点。
 - 人工安装继续使用 `easy-proxies-linux-amd64.tar.gz` / `easy-proxies-linux-arm64.tar.gz`。
 - 构建时会注入版本信息，可通过 `easy-proxies -version` 和 `GET /api/version` 查看。
 

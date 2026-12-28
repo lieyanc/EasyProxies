@@ -14,12 +14,35 @@ import (
 	"easy-proxies/internal/app"
 	"easy-proxies/internal/config"
 	"easy-proxies/internal/monitor"
+	"easy-proxies/internal/updater"
 	"easy-proxies/internal/version"
 
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 func main() {
+	err := run()
+	if err == nil {
+		return
+	}
+
+	if app.IsEnvironmentError(err) {
+		fmt.Fprintf(os.Stderr, "proxy pool exited with environment error: %v\n", err)
+		os.Exit(1)
+	}
+
+	if attempted, rollbackErr := updater.TryRollbackFailedStartup(); attempted {
+		log.Printf("startup failed after OTA update (%v); automatic rollback failed: %v", err, rollbackErr)
+		os.Exit(1)
+	} else if rollbackErr != nil {
+		log.Printf("inspect OTA rollback state: %v", rollbackErr)
+	}
+
+	fmt.Fprintf(os.Stderr, "proxy pool exited with error: %v\n", err)
+	os.Exit(1)
+}
+
+func run() error {
 	var configPath string
 	var showVersion bool
 	flag.StringVar(&configPath, "config", "", "path to config file (default: config.yaml next to executable)")
@@ -28,10 +51,14 @@ func main() {
 
 	if showVersion {
 		fmt.Printf("easy-proxies %s (commit=%s, built=%s)\n", version.Version, version.Commit, version.BuildTime)
-		return
+		return nil
 	}
 	if configPath == "" {
 		configPath = defaultConfigPath()
+	}
+
+	if _, err := config.EnsureConfig(configPath); err != nil {
+		return fmt.Errorf("prepare config: %w", err)
 	}
 
 	var cfg *config.Config
@@ -46,7 +73,7 @@ func main() {
 			time.Sleep(time.Duration(attempt*10) * time.Second)
 			continue
 		}
-		log.Fatalf("load config: %v", err)
+		return fmt.Errorf("load config: %w", err)
 	}
 
 	// Setup logging based on config
@@ -56,10 +83,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := app.Run(ctx, cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "proxy pool exited with error: %v\n", err)
-		os.Exit(1)
-	}
+	return app.Run(ctx, cfg)
 }
 
 func defaultConfigPath() string {

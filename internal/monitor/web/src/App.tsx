@@ -246,13 +246,17 @@ const DEFAULT_CORE_FORM: CoreSettingsForm = {
     address: "",
     port: "",
     username: "",
-    password: ""
+    password: "",
+    has_password: false,
+    clear_password: false
   },
   multi_port: {
     address: "",
     base_port: "",
     username: "",
-    password: ""
+    password: "",
+    has_password: false,
+    clear_password: false
   },
   pool: {
     mode: "sequential",
@@ -264,6 +268,8 @@ const DEFAULT_CORE_FORM: CoreSettingsForm = {
   management: {
     listen: "",
     password: "",
+    has_password: false,
+    clear_password: false,
     health_check_interval: "5m",
     health_check_concurrency: "",
     initial_check_concurrency: ""
@@ -297,6 +303,8 @@ const DEFAULT_UPDATE_FORM: Required<UpdateConfig> = {
   enabled: false,
   channel: "stable",
   check_interval: "1h",
+  source: "github",
+  proxy_url: "",
   repo: "lieyanc/easy-proxies",
   use_fastest_node: false
 };
@@ -357,12 +365,15 @@ function App() {
   const [configNodes, setConfigNodes] = useState<ConfigNode[]>([]);
   const [nodeDialogOpen, setNodeDialogOpen] = useState(false);
   const [editingNodeName, setEditingNodeName] = useState("");
+  const [editingNodeMaskedUri, setEditingNodeMaskedUri] = useState("");
   const [nodeForm, setNodeForm] = useState<ConfigNode>({
     name: "",
     uri: "",
     port: undefined,
     username: "",
-    password: ""
+    password: "",
+    has_password: false,
+    clear_password: false
   });
   const [warpDialogOpen, setWarpDialogOpen] = useState(false);
   const [warpRegistering, setWarpRegistering] = useState(false);
@@ -389,6 +400,9 @@ function App() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
   const [currentVersion, setCurrentVersion] = useState("dev");
   const [otaSaving, setOtaSaving] = useState(false);
+  const [otaReconnecting, setOtaReconnecting] = useState(false);
+  const seenVersionRef = useRef("");
+  const expectingRestartRef = useRef(false);
   const [loadingOverlay, setLoadingOverlay] = useState<{ title: string; detail?: string } | null>(
     null
   );
@@ -813,18 +827,30 @@ function App() {
 
   function openAddNodeDialog() {
     setEditingNodeName("");
-    setNodeForm({ name: "", uri: "", port: undefined, username: "", password: "" });
+    setEditingNodeMaskedUri("");
+    setNodeForm({
+      name: "",
+      uri: "",
+      port: undefined,
+      username: "",
+      password: "",
+      has_password: false,
+      clear_password: false
+    });
     setNodeDialogOpen(true);
   }
 
   function openEditNodeDialog(node: ConfigNode) {
     setEditingNodeName(node.name);
+    setEditingNodeMaskedUri(node.uri || "");
     setNodeForm({
       name: node.name || "",
-      uri: node.uri || "",
+      uri: "",
       port: node.port || undefined,
       username: node.username || "",
-      password: node.password || ""
+      password: "",
+      has_password: Boolean(node.has_password),
+      clear_password: false
     });
     setNodeDialogOpen(true);
   }
@@ -872,7 +898,8 @@ function App() {
       uri: nodeForm.uri.trim(),
       port: Number(nodeForm.port) || 0,
       username: nodeForm.username || "",
-      password: nodeForm.password || ""
+      password: nodeForm.clear_password ? "" : nodeForm.password || "",
+      clear_password: Boolean(nodeForm.clear_password)
     };
     const url = editingNodeName
       ? `/api/nodes/config/${encodeURIComponent(editingNodeName)}`
@@ -985,6 +1012,7 @@ function App() {
       }
 
       await refreshNodes(true);
+      await loadSettingsPage();
     } catch (error) {
       handleApiError(error, "设置保存失败");
     } finally {
@@ -999,15 +1027,40 @@ function App() {
         apiJson<VersionResponse>("/api/version"),
         apiJson<UpdateStatusResponse>("/api/update/status")
       ]);
-      setCurrentVersion(version.version?.version || status.status?.current_version || "dev");
+      const nextVersion = version.version?.version || status.status?.current_version || "";
+      if (nextVersion) {
+        if (seenVersionRef.current && seenVersionRef.current !== nextVersion) {
+          window.location.reload();
+          return;
+        }
+        seenVersionRef.current = nextVersion;
+        setCurrentVersion(nextVersion);
+      }
+
+      const nextState = status.status?.state;
+      if (nextState === "applying") {
+        expectingRestartRef.current = true;
+      } else if (nextState === "failed" || nextState === "idle" || nextState === "ready") {
+        if (expectingRestartRef.current && otaReconnecting) {
+          expectingRestartRef.current = false;
+          setOtaReconnecting(false);
+        } else if (nextState === "failed") {
+          expectingRestartRef.current = false;
+          setOtaReconnecting(false);
+        }
+      }
       setUpdateStatus(status);
     } catch (error) {
       if (error instanceof UnauthorizedError) {
         setAuthenticated(false);
         setLoginOpen(true);
+        return;
+      }
+      if (expectingRestartRef.current) {
+        setOtaReconnecting(true);
       }
     }
-  }, []);
+  }, [otaReconnecting]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -1031,19 +1084,25 @@ function App() {
 
     const state = updateStatus?.status?.state;
     const isRunning = isOtaActiveState(state);
-    if (activeTab !== "ota" && !isRunning) return;
+    const fastPoll = isRunning || otaReconnecting || expectingRestartRef.current;
+    if (activeTab !== "ota" && !fastPoll) return;
 
-    const intervalMs = isRunning ? 1000 : 5000;
+    const intervalMs = fastPoll ? 1500 : 5000;
     const id = window.setInterval(() => {
-      if (document.hidden && !isRunning) return;
+      if (document.hidden && !fastPoll) return;
       void loadUpdateStatus();
     }, intervalMs);
 
     return () => window.clearInterval(id);
-  }, [activeTab, authenticated, loadUpdateStatus, updateStatus?.status?.state]);
+  }, [activeTab, authenticated, loadUpdateStatus, otaReconnecting, updateStatus?.status?.state]);
 
   async function handleOtaSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const trimmedProxy = updateForm.proxy_url.trim();
+    if (updateForm.source === "proxy" && !trimmedProxy) {
+      toast.error("选择代理镜像源时请填写代理 URL");
+      return;
+    }
     const nextSnapshot = JSON.stringify(updateForm);
     if (nextSnapshot === updateSnapshot) {
       toast.message("OTA 配置未变更");
@@ -1051,14 +1110,14 @@ function App() {
     }
     setOtaSaving(true);
     try {
-      const settings = await apiJson<SettingsResponse>("/api/settings");
       await apiJson<{ message: string }>("/api/settings", {
         ...jsonRequest("PUT", {
-          ...settings,
           update: {
             enabled: updateForm.enabled,
             channel: updateForm.channel,
             check_interval: updateForm.check_interval || "1h",
+            source: updateForm.source || "github",
+            proxy_url: trimmedProxy,
             repo: updateForm.repo,
             use_fastest_node: updateForm.use_fastest_node
           }
@@ -1100,7 +1159,12 @@ function App() {
       const payload = await apiJson<{ ok: boolean; status: string }>("/api/update/apply", {
         method: "POST"
       });
-      toast.success(payload.status === "applying" ? "正在应用更新" : "更新任务已启动");
+      if (payload.status === "applying") {
+        expectingRestartRef.current = true;
+        toast.success("正在重启并应用更新，页面将在新版本就绪后自动刷新");
+      } else {
+        toast.success("更新任务已启动");
+      }
       await loadUpdateStatus();
     } catch (error) {
       handleApiError(error, "更新启动失败");
@@ -1192,6 +1256,7 @@ function App() {
                     setForm={setUpdateForm}
                     status={updateStatus}
                     currentVersion={currentVersion}
+                    reconnecting={otaReconnecting}
                     saving={otaSaving}
                     onSubmit={handleOtaSave}
                     onCheck={checkUpdateNow}
@@ -1231,6 +1296,7 @@ function App() {
           open={nodeDialogOpen}
           onOpenChange={setNodeDialogOpen}
           editing={Boolean(editingNodeName)}
+          maskedUri={editingNodeMaskedUri}
           form={nodeForm}
           setForm={setNodeForm}
           onSubmit={handleNodeSubmit}
@@ -1243,7 +1309,12 @@ function App() {
           registering={warpRegistering}
           onSubmit={handleWarpRegister}
         />
-        {loadingOverlay ? (
+        {otaReconnecting ? (
+          <LoadingOverlay
+            title="服务正在重启并应用更新..."
+            detail="正在等待重新连接，检测到新版本后将自动刷新页面"
+          />
+        ) : loadingOverlay ? (
           <LoadingOverlay title={loadingOverlay.title} detail={loadingOverlay.detail} />
         ) : null}
       </div>
@@ -2351,6 +2422,7 @@ function OtaView({
   setForm,
   status,
   currentVersion,
+  reconnecting,
   saving,
   onSubmit,
   onCheck,
@@ -2361,6 +2433,7 @@ function OtaView({
   setForm: React.Dispatch<React.SetStateAction<Required<UpdateConfig>>>;
   status: UpdateStatusResponse | null;
   currentVersion: string;
+  reconnecting: boolean;
   saving: boolean;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onCheck: () => void;
@@ -2368,23 +2441,24 @@ function OtaView({
   onDismiss: () => void;
 }) {
   const state = status?.status?.state || (status?.enabled ? "idle" : "disabled");
-  const stateLabel = otaStateLabel(state);
+  const stateLabel = reconnecting ? "重启重连中" : otaStateLabel(state);
   const progress = clampPercent(status?.status?.progress);
   const downloadProgress = clampPercent(status?.status?.download_progress);
-  const isRunning = isOtaActiveState(state);
+  const isRunning = isOtaActiveState(state) || reconnecting;
   const progressLabel = `${Math.round(progress)}%`;
-  const statusMessage =
-    status?.message ||
-    status?.status?.error ||
-    status?.status?.release_notes ||
-    (status?.status?.last_check ? `上次检查: ${status.status.last_check}` : "");
+  const releaseNotes = (status?.status?.release_notes || "").trim();
+  const errorText = status?.status?.error || "";
+  const lastCheckLabel = status?.status?.last_check ? `上次检查: ${status.status.last_check}` : "";
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-normal">OTA 更新</h1>
-          <p className="mt-1 text-sm text-muted-foreground">{stateLabel}</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {stateLabel}
+            {lastCheckLabel ? ` · ${lastCheckLabel}` : ""}
+          </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <Button type="button" variant="outline" onClick={onCheck} disabled={isRunning}>
@@ -2397,7 +2471,7 @@ function OtaView({
             ) : (
               <UploadCloud className="h-4 w-4" />
             )}
-            下载/应用
+            {state === "ready" ? "重启应用" : "下载/应用"}
           </Button>
           <Button type="button" variant="outline" onClick={onDismiss} disabled={state !== "ready"}>
             忽略
@@ -2405,11 +2479,31 @@ function OtaView({
         </div>
       </div>
 
+      {reconnecting || state === "applying" ? (
+        <Alert>
+          <Loader2 className="h-4 w-4 animate-spin" />
+          <AlertTitle>正在重启服务</AlertTitle>
+          <AlertDescription>
+            服务正在切换新版本并重启，断联期间会自动重连；检测到新版本上线后将自动刷新页面。
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      {errorText ? (
+        <Alert variant="destructive">
+          <ShieldAlert className="h-4 w-4" />
+          <AlertTitle>更新异常</AlertTitle>
+          <AlertDescription className="break-all font-mono text-xs">{errorText}</AlertDescription>
+        </Alert>
+      ) : null}
+
       <div className="grid gap-4 md:grid-cols-3">
         <MetricCard label="当前版本" value={currentVersion} compact />
         <MetricCard label="最新版本" value={status?.status?.latest_version || "-"} compact />
         <MetricCard label="更新状态" value={stateLabel} compact />
       </div>
+
+      {releaseNotes ? <ReleaseNotesCard notes={releaseNotes} /> : null}
 
       <Card className="overflow-hidden">
         <CardHeader className="border-b">
@@ -2424,12 +2518,27 @@ function OtaView({
             />
             <SwitchField
               label="下载走最快节点"
+              description="OTA 检查与下载流量优先通过代理池最低延迟节点"
               checked={form.use_fastest_node}
               onCheckedChange={(use_fastest_node) =>
                 setForm((prev) => ({ ...prev, use_fastest_node }))
               }
             />
             <div className="grid gap-4 md:grid-cols-2">
+              <Field label="更新源">
+                <Select
+                  value={form.source}
+                  onValueChange={(source) => setForm((prev) => ({ ...prev, source }))}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="github">GitHub 直连</SelectItem>
+                    <SelectItem value="proxy">代理镜像 (FireRepoDownloader)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
               <Field label="更新通道">
                 <Select
                   value={form.channel}
@@ -2444,6 +2553,20 @@ function OtaView({
                   </SelectContent>
                 </Select>
               </Field>
+              {form.source === "proxy" ? (
+                <Field label="代理服务地址 (FireRepoDownloader)" className="md:col-span-2">
+                  <Input
+                    value={form.proxy_url}
+                    onChange={(event) =>
+                      setForm((prev) => ({ ...prev, proxy_url: event.target.value }))
+                    }
+                    placeholder="https://your-mirror.example.com"
+                  />
+                  <FieldDescription className="text-xs">
+                    兼容 FireRepoDownloader API（/api/releases/... 与 /download/...），默认留空。
+                  </FieldDescription>
+                </Field>
+              ) : null}
               <Field label="检查间隔">
                 <Input
                   value={form.check_interval}
@@ -2467,9 +2590,9 @@ function OtaView({
                 <span>整体 {progressLabel}</span>
                 {state === "downloading" ? <span>下载 {Math.round(downloadProgress)}%</span> : null}
               </div>
-              <p className="line-clamp-3 text-xs text-muted-foreground">
-                {statusMessage}
-              </p>
+              {status?.message ? (
+                <p className="text-xs text-muted-foreground">{status.message}</p>
+              ) : null}
             </div>
             <Button type="submit" disabled={saving}>
               {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
@@ -2480,6 +2603,176 @@ function OtaView({
       </Card>
     </div>
   );
+}
+
+function ReleaseNotesCard({ notes }: { notes: string }) {
+  const blocks = useMemo(() => parseSafeMarkdownBlocks(notes), [notes]);
+
+  return (
+    <Card className="overflow-hidden">
+      <CardHeader className="border-b py-3">
+        <CardTitle className="flex items-center gap-2 text-base">
+          <FileText className="h-4 w-4 text-muted-foreground" />
+          更新说明 (Release Notes)
+        </CardTitle>
+        <CardDescription>本次构建包含的提交摘要与变更说明</CardDescription>
+      </CardHeader>
+      <CardContent className="p-4">
+        <div
+          role="region"
+          aria-label="Release notes"
+          className="scrollbar-thin max-h-72 overflow-y-auto overscroll-contain pr-2 text-sm leading-relaxed"
+        >
+          <div className="space-y-2.5 break-words">
+            {blocks.map((block, index) => {
+              if (block.type === "heading") {
+                return (
+                  <div
+                    key={index}
+                    className={cn(
+                      "font-semibold text-foreground",
+                      block.level <= 2 ? "pt-1 text-base" : "pt-2 text-sm"
+                    )}
+                  >
+                    {renderSafeInlineMarkdown(block.text)}
+                  </div>
+                );
+              }
+              if (block.type === "list") {
+                return (
+                  <ul key={index} className="list-disc space-y-1.5 pl-5 text-muted-foreground">
+                    {block.items.map((item, itemIdx) => (
+                      <li key={itemIdx} className="text-foreground/90">
+                        {renderSafeInlineMarkdown(item)}
+                      </li>
+                    ))}
+                  </ul>
+                );
+              }
+              return (
+                <p key={index} className="text-muted-foreground">
+                  {renderSafeInlineMarkdown(block.text)}
+                </p>
+              );
+            })}
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+type SafeMarkdownBlock =
+  | { type: "heading"; level: number; text: string }
+  | { type: "list"; items: string[] }
+  | { type: "paragraph"; text: string };
+
+function parseSafeMarkdownBlocks(raw: string): SafeMarkdownBlock[] {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const blocks: SafeMarkdownBlock[] = [];
+  let listItems: string[] = [];
+
+  const flushList = () => {
+    if (listItems.length) {
+      blocks.push({ type: "list", items: listItems });
+      listItems = [];
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+    if (headingMatch) {
+      flushList();
+      blocks.push({ type: "heading", level: headingMatch[1].length, text: headingMatch[2] });
+      continue;
+    }
+    const listMatch = /^[-*]\s+(.+)$/.exec(line);
+    if (listMatch) {
+      listItems.push(listMatch[1]);
+      continue;
+    }
+    flushList();
+    blocks.push({ type: "paragraph", text: line });
+  }
+  flushList();
+  return blocks;
+}
+
+function unescapeMarkdownText(text: string): string {
+  return text
+    .replace(/&amp;/g, "&")
+    .replace(/\\([\\`*_{}\[\]()<>#+.!|~-])/g, "$1");
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function renderSafeInlineMarkdown(text: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const tokenRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(unescapeMarkdownText(text.slice(lastIndex, match.index)));
+    }
+    if (match[1] !== undefined && match[2] !== undefined && isSafeHttpUrl(match[2])) {
+      const label = match[1];
+      const href = match[2];
+      const codeInner = /^`([^`]+)`$/.exec(label);
+      nodes.push(
+        <a
+          key={`link-${key++}`}
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-primary underline decoration-primary/40 underline-offset-4 hover:decoration-primary"
+        >
+          {codeInner ? (
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
+              {unescapeMarkdownText(codeInner[1])}
+            </code>
+          ) : (
+            unescapeMarkdownText(label)
+          )}
+        </a>
+      );
+    } else if (match[3] !== undefined) {
+      nodes.push(
+        <strong key={`b-${key++}`} className="font-semibold text-foreground">
+          {unescapeMarkdownText(match[3])}
+        </strong>
+      );
+    } else if (match[4] !== undefined) {
+      nodes.push(
+        <code
+          key={`c-${key++}`}
+          className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground"
+        >
+          {unescapeMarkdownText(match[4])}
+        </code>
+      );
+    }
+    lastIndex = tokenRegex.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(unescapeMarkdownText(text.slice(lastIndex)));
+  }
+  return nodes;
 }
 
 function SettingsView({
@@ -2578,13 +2871,18 @@ function SettingsView({
                 onChange={(event) => patch("listener", { username: event.target.value })}
               />
             </Field>
-            <Field label="密码">
-              <Input
-                type="password"
-                value={form.listener.password}
-                onChange={(event) => patch("listener", { password: event.target.value })}
-              />
-            </Field>
+            <MaskedPasswordField
+              label="密码"
+              value={form.listener.password}
+              hasPassword={form.listener.has_password}
+              clearPassword={form.listener.clear_password}
+              onChange={(password) =>
+                patch("listener", { password, clear_password: false })
+              }
+              onClearChange={(clear_password) =>
+                patch("listener", { clear_password, password: clear_password ? "" : form.listener.password })
+              }
+            />
           </div>
         </Section>
 
@@ -2611,13 +2909,21 @@ function SettingsView({
                 onChange={(event) => patch("multi_port", { username: event.target.value })}
               />
             </Field>
-            <Field label="密码">
-              <Input
-                type="password"
-                value={form.multi_port.password}
-                onChange={(event) => patch("multi_port", { password: event.target.value })}
-              />
-            </Field>
+            <MaskedPasswordField
+              label="密码"
+              value={form.multi_port.password}
+              hasPassword={form.multi_port.has_password}
+              clearPassword={form.multi_port.clear_password}
+              onChange={(password) =>
+                patch("multi_port", { password, clear_password: false })
+              }
+              onClearChange={(clear_password) =>
+                patch("multi_port", {
+                  clear_password,
+                  password: clear_password ? "" : form.multi_port.password
+                })
+              }
+            />
           </div>
         </Section>
 
@@ -2680,13 +2986,21 @@ function SettingsView({
                 placeholder="0.0.0.0:8080"
               />
             </Field>
-            <Field label="访问密码">
-              <Input
-                type="password"
-                value={form.management.password}
-                onChange={(event) => patch("management", { password: event.target.value })}
-              />
-            </Field>
+            <MaskedPasswordField
+              label="访问密码"
+              value={form.management.password}
+              hasPassword={form.management.has_password}
+              clearPassword={form.management.clear_password}
+              onChange={(password) =>
+                patch("management", { password, clear_password: false })
+              }
+              onClearChange={(clear_password) =>
+                patch("management", {
+                  clear_password,
+                  password: clear_password ? "" : form.management.password
+                })
+              }
+            />
             <Field label="健康检查间隔">
               <Input
                 value={form.management.health_check_interval}
@@ -3367,6 +3681,7 @@ function NodeEditorDialog({
   open,
   onOpenChange,
   editing,
+  maskedUri,
   form,
   setForm,
   onSubmit
@@ -3374,6 +3689,7 @@ function NodeEditorDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editing: boolean;
+  maskedUri: string;
   form: ConfigNode;
   setForm: React.Dispatch<React.SetStateAction<ConfigNode>>;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
@@ -3395,12 +3711,17 @@ function NodeEditorDialog({
             />
           </Field>
           <Field label="URI">
+            {editing && maskedUri ? (
+              <div className="rounded-sm bg-muted px-2 py-1 font-mono text-xs text-muted-foreground break-all">
+                当前（已脱敏）: {maskedUri}
+              </div>
+            ) : null}
             <Textarea
               value={form.uri}
               onChange={(event) => setForm((prev) => ({ ...prev, uri: event.target.value }))}
               className="min-h-24 font-mono text-xs"
-              placeholder="vless://..."
-              required
+              placeholder={editing ? "留空保持现有 URI 不变，或输入新 URI 替换" : "vless://..."}
+              required={!editing}
             />
           </Field>
           <div className="grid gap-4 md:grid-cols-3">
@@ -3421,13 +3742,22 @@ function NodeEditorDialog({
                 onChange={(event) => setForm((prev) => ({ ...prev, username: event.target.value }))}
               />
             </Field>
-            <Field label="密码">
-              <Input
-                type="password"
-                value={form.password || ""}
-                onChange={(event) => setForm((prev) => ({ ...prev, password: event.target.value }))}
-              />
-            </Field>
+            <MaskedPasswordField
+              label="密码"
+              value={form.password || ""}
+              hasPassword={Boolean(editing && form.has_password)}
+              clearPassword={Boolean(form.clear_password)}
+              onChange={(password) =>
+                setForm((prev) => ({ ...prev, password, clear_password: false }))
+              }
+              onClearChange={(clear_password) =>
+                setForm((prev) => ({
+                  ...prev,
+                  clear_password,
+                  password: clear_password ? "" : prev.password
+                }))
+              }
+            />
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
@@ -3682,6 +4012,56 @@ function Field({
   );
 }
 
+function MaskedPasswordField({
+  label,
+  value,
+  hasPassword,
+  clearPassword,
+  onChange,
+  onClearChange
+}: {
+  label: string;
+  value: string;
+  hasPassword: boolean;
+  clearPassword: boolean;
+  onChange: (value: string) => void;
+  onClearChange: (clear: boolean) => void;
+}) {
+  return (
+    <FieldRoot>
+      <div className="flex items-center justify-between gap-2">
+        <FieldLabel>{label}</FieldLabel>
+        <Badge variant={hasPassword && !clearPassword ? "success" : "secondary"} className="text-[10px]">
+          {clearPassword ? "待清空" : hasPassword ? "已设置" : "未设置"}
+        </Badge>
+      </div>
+      <Input
+        type="password"
+        value={value}
+        disabled={clearPassword}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={
+          clearPassword
+            ? "保存后将清空密码"
+            : hasPassword
+              ? "已设置，留空保持不变"
+              : "未设置，输入新密码"
+        }
+        autoComplete="new-password"
+      />
+      {hasPassword ? (
+        <label className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
+          <Checkbox
+            checked={clearPassword}
+            onCheckedChange={(checked) => onClearChange(Boolean(checked))}
+          />
+          清空密码
+        </label>
+      ) : null}
+    </FieldRoot>
+  );
+}
+
 function SwitchField({
   label,
   checked,
@@ -3777,6 +4157,15 @@ function normalizeCoreForm(
   settings: SettingsResponse,
   subscription: SubscriptionConfig
 ): CoreSettingsForm {
+  const hasListenerPassword = Boolean(
+    settings.has_listener_password ?? settings.listener?.has_password
+  );
+  const hasMultiPortPassword = Boolean(
+    settings.has_multi_port_password ?? settings.multi_port?.has_password
+  );
+  const hasManagementPassword = Boolean(
+    settings.has_management_password ?? settings.management?.has_password
+  );
   return {
     mode: settings.mode || "pool",
     external_ip: settings.external_ip || "",
@@ -3786,13 +4175,17 @@ function normalizeCoreForm(
       address: settings.listener?.address || "",
       port: settings.listener?.port ? String(settings.listener.port) : "",
       username: settings.listener?.username || "",
-      password: settings.listener?.password || ""
+      password: "",
+      has_password: hasListenerPassword,
+      clear_password: false
     },
     multi_port: {
       address: settings.multi_port?.address || "",
       base_port: settings.multi_port?.base_port ? String(settings.multi_port.base_port) : "",
       username: settings.multi_port?.username || "",
-      password: settings.multi_port?.password || ""
+      password: "",
+      has_password: hasMultiPortPassword,
+      clear_password: false
     },
     pool: {
       mode: normalizePoolMode(settings.pool?.mode),
@@ -3803,7 +4196,9 @@ function normalizeCoreForm(
     },
     management: {
       listen: settings.management?.listen || "",
-      password: settings.management?.password || "",
+      password: "",
+      has_password: hasManagementPassword,
+      clear_password: false,
       health_check_interval: settings.management?.health_check_interval || "5m",
       health_check_concurrency: settings.management?.health_check_concurrency
         ? String(settings.management.health_check_concurrency)
@@ -3848,13 +4243,15 @@ function buildCorePayload(form: CoreSettingsForm) {
       address: form.listener.address,
       port: Number(form.listener.port) || 0,
       username: form.listener.username,
-      password: form.listener.password
+      password: form.listener.clear_password ? "" : form.listener.password,
+      clear_password: form.listener.clear_password
     },
     multi_port: {
       address: form.multi_port.address,
       base_port: Number(form.multi_port.base_port) || 0,
       username: form.multi_port.username,
-      password: form.multi_port.password
+      password: form.multi_port.clear_password ? "" : form.multi_port.password,
+      clear_password: form.multi_port.clear_password
     },
     pool: {
       mode: normalizePoolMode(form.pool.mode),
@@ -3865,7 +4262,8 @@ function buildCorePayload(form: CoreSettingsForm) {
     },
     management: {
       listen: form.management.listen,
-      password: form.management.password,
+      password: form.management.clear_password ? "" : form.management.password,
+      clear_password: form.management.clear_password,
       health_check_interval: form.management.health_check_interval || "5m",
       health_check_concurrency: Number(form.management.health_check_concurrency) || 0,
       initial_check_concurrency: Number(form.management.initial_check_concurrency) || 0
@@ -3927,6 +4325,8 @@ function normalizeUpdateForm(update: UpdateConfig): Required<UpdateConfig> {
     enabled: Boolean(update.enabled),
     channel: update.channel || "stable",
     check_interval: update.check_interval || "1h",
+    source: update.source === "proxy" ? "proxy" : "github",
+    proxy_url: update.proxy_url || "",
     repo: update.repo || DEFAULT_UPDATE_FORM.repo,
     use_fastest_node: Boolean(update.use_fastest_node)
   };

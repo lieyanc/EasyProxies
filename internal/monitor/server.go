@@ -86,14 +86,22 @@ type SubscriptionStatus struct {
 	NodesModified bool      `json:"nodes_modified"` // True if nodes.txt was modified since last refresh
 }
 
+// BundleAvailable reports whether the embedded WebUI bundle is present.
+func BundleAvailable() bool {
+	data, err := embeddedFS.ReadFile("assets/index.html")
+	return err == nil && len(data) > 0
+}
+
 // Server exposes HTTP endpoints for monitoring.
 type Server struct {
-	cfg    Config
-	cfgMu  sync.RWMutex   // 保护动态配置字段
-	cfgSrc *config.Config // 可持久化的配置对象
-	mgr    *Manager
-	srv    *http.Server
-	logger *log.Logger
+	cfg        Config
+	cfgMu      sync.RWMutex   // 保护动态配置字段
+	cfgSrc     *config.Config // 可持久化的配置对象
+	mgr        *Manager
+	srv        *http.Server
+	logger     *log.Logger
+	listenAddr net.Addr
+	errCh      chan error
 
 	// Session management
 	sessionMu  sync.RWMutex
@@ -312,6 +320,7 @@ func NewServer(cfg Config, mgr *Manager, logger *log.Logger) *Server {
 		cfg:           cfg,
 		mgr:           mgr,
 		logger:        logger,
+		errCh:         make(chan error, 1),
 		sessions:      make(map[string]*Session),
 		sessionTTL:    24 * time.Hour,
 		probeSem:      semaphore.NewWeighted(maxConcurrentProbes),
@@ -435,25 +444,54 @@ func (s *Server) getSettings() (externalIP, probeTarget string, skipCertVerify b
 	return s.cfg.ExternalIP, s.cfg.ProbeTarget, s.cfg.SkipCertVerify, logCfg
 }
 
-// Start launches the HTTP server.
-func (s *Server) Start(ctx context.Context) {
+// Start binds the TCP listener synchronously and launches the HTTP server.
+func (s *Server) Start(ctx context.Context) error {
 	if s == nil || s.srv == nil {
-		return
+		return nil
 	}
 	s.logger.Printf("Starting monitor server on %s", s.cfg.Listen)
+	ln, err := net.Listen("tcp", s.cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("listen monitor server on %s: %w", s.cfg.Listen, err)
+	}
+	s.cfgMu.Lock()
+	s.listenAddr = ln.Addr()
+	s.cfgMu.Unlock()
+
 	go func() {
-		if err := s.srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := s.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.logger.Printf("❌ Monitor server error: %v", err)
+			select {
+			case s.errCh <- err:
+			default:
+			}
 		}
 	}()
-	// Give server a moment to start and check for immediate errors
-	time.Sleep(100 * time.Millisecond)
-	s.logger.Printf("✅ Monitor server started on http://%s", s.cfg.Listen)
+	s.logger.Printf("✅ Monitor server started on http://%s", ln.Addr().String())
 
 	go func() {
 		<-ctx.Done()
 		s.Shutdown(context.Background())
 	}()
+	return nil
+}
+
+// ListenAddr returns the bound TCP address once Start has succeeded.
+func (s *Server) ListenAddr() net.Addr {
+	if s == nil {
+		return nil
+	}
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.listenAddr
+}
+
+// Err returns a channel that receives unexpected server exit errors.
+func (s *Server) Err() <-chan error {
+	if s == nil {
+		return nil
+	}
+	return s.errCh
 }
 
 // Shutdown stops the server gracefully.
@@ -1020,11 +1058,18 @@ func writeJSONError(w http.ResponseWriter, status int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": message})
 }
 
+// managementPassword returns the active WebUI password (thread-safe).
+func (s *Server) managementPassword() string {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg.Password
+}
+
 // withAuth 认证中间件，如果配置了密码则需要验证
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// 如果没有配置密码，直接放行
-		if s.cfg.Password == "" {
+		if s.managementPassword() == "" {
 			next(w, r)
 			return
 		}
@@ -1054,8 +1099,9 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 
 // handleAuth 处理登录认证
 func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
+	password := s.managementPassword()
 	// 如果没有配置密码，直接返回成功（不需要token）
-	if s.cfg.Password == "" {
+	if password == "" {
 		writeJSON(w, map[string]any{"message": "无需密码", "no_password": true})
 		return
 	}
@@ -1076,7 +1122,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 使用 constant-time 比较防止时序攻击
-	if !secureCompareStrings(req.Password, s.cfg.Password) {
+	if !secureCompareStrings(req.Password, password) {
 		// 添加随机延迟防止暴力破解
 		time.Sleep(time.Duration(100+mathrand.Intn(200)) * time.Millisecond)
 		w.WriteHeader(http.StatusUnauthorized)
@@ -1306,7 +1352,9 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(strings.Join(lines, "\n")))
 }
 
-// handleSettings handles GET/PUT for dynamic settings (external_ip, probe_target, skip_cert_verify, log).
+// handleSettings handles GET/PUT for dynamic settings.
+// Plaintext passwords (listener.password, multi_port.password, management.password)
+// are never returned in GET responses; boolean has_*_password flags are returned instead.
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -1318,9 +1366,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.RUnlock()
 
 		resp := map[string]any{
-			"external_ip":      extIP,
-			"probe_target":     probeTarget,
-			"skip_cert_verify": skipCertVerify,
+			"external_ip":             extIP,
+			"probe_target":            probeTarget,
+			"skip_cert_verify":        skipCertVerify,
+			"has_listener_password":   false,
+			"has_multi_port_password": false,
+			"has_management_password": false,
 			"log": map[string]any{
 				"output":      logCfg.Output,
 				"file":        logCfg.File,
@@ -1344,24 +1395,32 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				"enabled":          false,
 				"channel":          "stable",
 				"check_interval":   "1h",
-				"proxy_base_url":   "",
+				"source":           "github",
+				"proxy_url":        "",
 				"repo":             "lieyanc/easy-proxies",
 				"use_fastest_node": false,
 			},
 		}
 		if cfg != nil {
+			hasListenerPass := cfg.Listener.Password != ""
+			hasMultiPortPass := cfg.MultiPort.Password != ""
+			hasManagementPass := cfg.Management.Password != ""
+
 			resp["mode"] = cfg.Mode
+			resp["has_listener_password"] = hasListenerPass
+			resp["has_multi_port_password"] = hasMultiPortPass
+			resp["has_management_password"] = hasManagementPass
 			resp["listener"] = map[string]any{
-				"address":  cfg.Listener.Address,
-				"port":     cfg.Listener.Port,
-				"username": cfg.Listener.Username,
-				"password": cfg.Listener.Password,
+				"address":      cfg.Listener.Address,
+				"port":         cfg.Listener.Port,
+				"username":     cfg.Listener.Username,
+				"has_password": hasListenerPass,
 			}
 			resp["multi_port"] = map[string]any{
-				"address":   cfg.MultiPort.Address,
-				"base_port": cfg.MultiPort.BasePort,
-				"username":  cfg.MultiPort.Username,
-				"password":  cfg.MultiPort.Password,
+				"address":      cfg.MultiPort.Address,
+				"base_port":    cfg.MultiPort.BasePort,
+				"username":     cfg.MultiPort.Username,
+				"has_password": hasMultiPortPass,
 			}
 			poolMode, ok := config.NormalizePoolMode(cfg.Pool.Mode)
 			if !ok {
@@ -1376,7 +1435,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			resp["management"] = map[string]any{
 				"listen":                    cfg.Management.Listen,
-				"password":                  cfg.Management.Password,
+				"has_password":              hasManagementPass,
 				"health_check_interval":     cfg.Management.HealthCheckInterval.String(),
 				"health_check_concurrency":  cfg.Management.HealthCheckConcurrency,
 				"initial_check_concurrency": cfg.Management.InitialCheckConcurrency,
@@ -1392,11 +1451,16 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				"exit_ip_probe_interval": cfg.GeoIP.ExitIPProbeInterval.String(),
 				"download_proxies":       cfg.GeoIP.DownloadProxies,
 			}
+			updateSource := strings.ToLower(strings.TrimSpace(cfg.Update.Source))
+			if updateSource == "" {
+				updateSource = "github"
+			}
 			resp["update"] = map[string]any{
 				"enabled":          cfg.Update.Enabled,
 				"channel":          cfg.Update.Channel,
 				"check_interval":   cfg.Update.CheckInterval.String(),
-				"proxy_base_url":   cfg.Update.ProxyBaseURL,
+				"source":           updateSource,
+				"proxy_url":        cfg.Update.ProxyURL,
 				"repo":             cfg.Update.Repo,
 				"use_fastest_node": cfg.Update.UseFastestNode,
 			}
@@ -1404,21 +1468,26 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, resp)
 	case http.MethodPut:
 		var req struct {
-			ExternalIP     string `json:"external_ip"`
-			ProbeTarget    string `json:"probe_target"`
-			SkipCertVerify bool   `json:"skip_cert_verify"`
-			Mode           string `json:"mode,omitempty"`
-			Listener       *struct {
-				Address  string `json:"address"`
-				Port     uint16 `json:"port"`
-				Username string `json:"username"`
-				Password string `json:"password"`
+			ExternalIP            *string `json:"external_ip,omitempty"`
+			ProbeTarget           *string `json:"probe_target,omitempty"`
+			SkipCertVerify        *bool   `json:"skip_cert_verify,omitempty"`
+			Mode                  string  `json:"mode,omitempty"`
+			ClearListenerPassword bool    `json:"clear_listener_password,omitempty"`
+			ClearMultiPortPass    bool    `json:"clear_multi_port_password,omitempty"`
+			ClearManagementPass   bool    `json:"clear_management_password,omitempty"`
+			Listener              *struct {
+				Address       string `json:"address"`
+				Port          uint16 `json:"port"`
+				Username      string `json:"username"`
+				Password      string `json:"password"`
+				ClearPassword bool   `json:"clear_password,omitempty"`
 			} `json:"listener,omitempty"`
 			MultiPort *struct {
-				Address  string `json:"address"`
-				BasePort uint16 `json:"base_port"`
-				Username string `json:"username"`
-				Password string `json:"password"`
+				Address       string `json:"address"`
+				BasePort      uint16 `json:"base_port"`
+				Username      string `json:"username"`
+				Password      string `json:"password"`
+				ClearPassword bool   `json:"clear_password,omitempty"`
 			} `json:"multi_port,omitempty"`
 			Pool *struct {
 				Mode               string `json:"mode"`
@@ -1430,6 +1499,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			Management *struct {
 				Listen                  string `json:"listen"`
 				Password                string `json:"password"`
+				ClearPassword           bool   `json:"clear_password,omitempty"`
 				HealthCheckInterval     string `json:"health_check_interval"`
 				HealthCheckConcurrency  int    `json:"health_check_concurrency"`
 				InitialCheckConcurrency int    `json:"initial_check_concurrency"`
@@ -1456,7 +1526,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				Enabled        bool   `json:"enabled"`
 				Channel        string `json:"channel"`
 				CheckInterval  string `json:"check_interval"`
-				ProxyBaseURL   string `json:"proxy_base_url"`
+				Source         string `json:"source"`
+				ProxyURL       string `json:"proxy_url"`
 				Repo           string `json:"repo"`
 				UseFastestNode bool   `json:"use_fastest_node"`
 			} `json:"update"`
@@ -1466,9 +1537,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"error": "请求格式错误"})
 			return
 		}
-
-		extIP := strings.TrimSpace(req.ExternalIP)
-		probeTarget := strings.TrimSpace(req.ProbeTarget)
 
 		var logCfg *config.LogConfig
 		if req.Log != nil {
@@ -1490,9 +1558,15 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 
 		nextCfg := *s.cfgSrc
-		nextCfg.ExternalIP = extIP
-		nextCfg.Management.ProbeTarget = probeTarget
-		nextCfg.SkipCertVerify = req.SkipCertVerify
+		if req.ExternalIP != nil {
+			nextCfg.ExternalIP = strings.TrimSpace(*req.ExternalIP)
+		}
+		if req.ProbeTarget != nil {
+			nextCfg.Management.ProbeTarget = strings.TrimSpace(*req.ProbeTarget)
+		}
+		if req.SkipCertVerify != nil {
+			nextCfg.SkipCertVerify = *req.SkipCertVerify
+		}
 
 		if req.Mode != "" {
 			nextCfg.Mode = req.Mode
@@ -1501,13 +1575,27 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			nextCfg.Listener.Address = req.Listener.Address
 			nextCfg.Listener.Port = req.Listener.Port
 			nextCfg.Listener.Username = req.Listener.Username
-			nextCfg.Listener.Password = req.Listener.Password
+			switch {
+			case req.Listener.ClearPassword || req.ClearListenerPassword:
+				nextCfg.Listener.Password = ""
+			case req.Listener.Password != "":
+				nextCfg.Listener.Password = req.Listener.Password
+			}
+		} else if req.ClearListenerPassword {
+			nextCfg.Listener.Password = ""
 		}
 		if req.MultiPort != nil {
 			nextCfg.MultiPort.Address = req.MultiPort.Address
 			nextCfg.MultiPort.BasePort = req.MultiPort.BasePort
 			nextCfg.MultiPort.Username = req.MultiPort.Username
-			nextCfg.MultiPort.Password = req.MultiPort.Password
+			switch {
+			case req.MultiPort.ClearPassword || req.ClearMultiPortPass:
+				nextCfg.MultiPort.Password = ""
+			case req.MultiPort.Password != "":
+				nextCfg.MultiPort.Password = req.MultiPort.Password
+			}
+		} else if req.ClearMultiPortPass {
+			nextCfg.MultiPort.Password = ""
 		}
 		if req.Pool != nil {
 			poolMode, ok := config.NormalizePoolMode(req.Pool.Mode)
@@ -1529,7 +1617,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Management != nil {
 			nextCfg.Management.Listen = req.Management.Listen
-			nextCfg.Management.Password = req.Management.Password
+			switch {
+			case req.Management.ClearPassword || req.ClearManagementPass:
+				nextCfg.Management.Password = ""
+			case req.Management.Password != "":
+				nextCfg.Management.Password = req.Management.Password
+			}
 			if req.Management.HealthCheckInterval != "" {
 				if d, err := time.ParseDuration(req.Management.HealthCheckInterval); err == nil && d > 0 {
 					nextCfg.Management.HealthCheckInterval = d
@@ -1543,6 +1636,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			if nextCfg.Management.InitialCheckConcurrency <= 0 {
 				nextCfg.Management.InitialCheckConcurrency = config.DefaultInitialCheckConcurrency()
 			}
+		} else if req.ClearManagementPass {
+			nextCfg.Management.Password = ""
 		}
 		if logCfg != nil {
 			nextCfg.Log.Output = logCfg.Output
@@ -1604,14 +1699,24 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 					nextCfg.Update.CheckInterval = d
 				}
 			}
-			nextCfg.Update.ProxyBaseURL = strings.TrimRight(strings.TrimSpace(req.Update.ProxyBaseURL), "/")
-			nextCfg.Update.Repo = strings.TrimSpace(req.Update.Repo)
+			nextCfg.Update.Source = strings.ToLower(strings.TrimSpace(req.Update.Source))
+			if nextCfg.Update.Source == "" {
+				nextCfg.Update.Source = "github"
+			}
+			nextCfg.Update.ProxyURL = strings.TrimRight(strings.TrimSpace(req.Update.ProxyURL), "/")
+			nextCfg.Update.Repo = strings.Trim(strings.TrimSpace(req.Update.Repo), "/")
 			nextCfg.Update.UseFastestNode = req.Update.UseFastestNode
 			if nextCfg.Update.CheckInterval <= 0 {
 				nextCfg.Update.CheckInterval = time.Hour
 			}
 			if nextCfg.Update.Repo == "" {
 				nextCfg.Update.Repo = "lieyanc/easy-proxies"
+			}
+			if err := config.ValidateUpdateConfig(nextCfg.Update); err != nil {
+				s.cfgMu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				writeJSON(w, map[string]any{"error": err.Error()})
+				return
 			}
 		}
 
@@ -1658,11 +1763,14 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 
 		writeJSON(w, map[string]any{
-			"message":          "设置已保存",
-			"external_ip":      extIP,
-			"probe_target":     probeTarget,
-			"skip_cert_verify": req.SkipCertVerify,
-			"need_reload":      true,
+			"message":                 "设置已保存",
+			"external_ip":             nextCfg.ExternalIP,
+			"probe_target":            nextCfg.Management.ProbeTarget,
+			"skip_cert_verify":        nextCfg.SkipCertVerify,
+			"has_listener_password":   nextCfg.Listener.Password != "",
+			"has_multi_port_password": nextCfg.MultiPort.Password != "",
+			"has_management_password": nextCfg.Management.Password != "",
+			"need_reload":             true,
 		})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1679,6 +1787,7 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 	if s.cfgSrc != nil {
 		info["update_channel"] = s.cfgSrc.Update.Channel
 		info["update_repo"] = s.cfgSrc.Update.Repo
+		info["update_source"] = s.cfgSrc.Update.Source
 	}
 	s.cfgMu.RUnlock()
 	writeJSON(w, map[string]any{"version": info})
@@ -1919,11 +2028,12 @@ func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request
 
 // nodePayload is the JSON request body for node CRUD operations.
 type nodePayload struct {
-	Name     string `json:"name"`
-	URI      string `json:"uri"`
-	Port     uint16 `json:"port"`
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Name          string `json:"name"`
+	URI           string `json:"uri"`
+	Port          uint16 `json:"port"`
+	Username      string `json:"username"`
+	Password      string `json:"password"`
+	ClearPassword bool   `json:"clear_password,omitempty"`
 }
 
 func (p nodePayload) toConfig() config.NodeConfig {
@@ -2009,13 +2119,13 @@ func (s *Server) handleWarpRegister(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		writeJSON(w, map[string]any{
 			"error": "WARP 节点已注册并保存，但核心重载失败: " + err.Error(),
-			"node":  node,
+			"node":  sanitizeConfigNode(node),
 		})
 		return
 	}
 
 	writeJSON(w, map[string]any{
-		"node":    node,
+		"node":    sanitizeConfigNode(node),
 		"message": "WARP 已注册并自动重载生效",
 	})
 }
@@ -2033,7 +2143,7 @@ func (s *Server) handleConfigNodes(w http.ResponseWriter, r *http.Request) {
 			s.respondNodeError(w, err)
 			return
 		}
-		writeJSON(w, map[string]any{"nodes": nodes})
+		writeJSON(w, map[string]any{"nodes": sanitizeConfigNodes(nodes)})
 	case http.MethodPost:
 		var payload nodePayload
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -2046,7 +2156,7 @@ func (s *Server) handleConfigNodes(w http.ResponseWriter, r *http.Request) {
 			s.respondNodeError(w, err)
 			return
 		}
-		writeJSON(w, map[string]any{"node": node, "message": "节点已添加，请点击重载使配置生效"})
+		writeJSON(w, map[string]any{"node": sanitizeConfigNode(node), "message": "节点已添加，请点击重载使配置生效"})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
@@ -2074,12 +2184,32 @@ func (s *Server) handleConfigNodeItem(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"error": "请求格式错误"})
 			return
 		}
-		node, err := s.nodeMgr.UpdateNode(r.Context(), nodeName, payload.toConfig())
+		nextNode := payload.toConfig()
+		// Preserve existing URI and password when omitted in masked edit payloads.
+		if strings.TrimSpace(nextNode.URI) == "" || (!payload.ClearPassword && nextNode.Password == "") {
+			if existingNodes, listErr := s.nodeMgr.ListConfigNodes(r.Context()); listErr == nil {
+				for _, existing := range existingNodes {
+					if existing.Name == strings.TrimSpace(nodeName) {
+						if strings.TrimSpace(nextNode.URI) == "" {
+							nextNode.URI = existing.URI
+						}
+						if !payload.ClearPassword && nextNode.Password == "" {
+							nextNode.Password = existing.Password
+						}
+						break
+					}
+				}
+			}
+		}
+		if payload.ClearPassword {
+			nextNode.Password = ""
+		}
+		node, err := s.nodeMgr.UpdateNode(r.Context(), nodeName, nextNode)
 		if err != nil {
 			s.respondNodeError(w, err)
 			return
 		}
-		writeJSON(w, map[string]any{"node": node, "message": "节点已更新，请点击重载使配置生效"})
+		writeJSON(w, map[string]any{"node": sanitizeConfigNode(node), "message": "节点已更新，请点击重载使配置生效"})
 	case http.MethodDelete:
 		if err := s.nodeMgr.DeleteNode(r.Context(), nodeName); err != nil {
 			s.respondNodeError(w, err)

@@ -568,7 +568,18 @@ func (m *Manager) ensureMonitor(ctx context.Context) error {
 	m.mu.Unlock()
 
 	if serverToStart != nil {
-		serverToStart.Start(ctx)
+		if err := serverToStart.Start(ctx); err != nil {
+			m.mu.Lock()
+			if m.monitorServer == serverToStart {
+				m.monitorServer = nil
+			}
+			if m.monitorMgr != nil {
+				m.monitorMgr.Stop()
+				m.monitorMgr = nil
+			}
+			m.mu.Unlock()
+			return err
+		}
 	}
 	return nil
 }

@@ -73,6 +73,8 @@ export type ConfigNode = {
   port?: number;
   username?: string;
   password?: string;
+  has_password?: boolean;
+  clear_password?: boolean;
   source?: string;
 };
 
@@ -110,17 +112,20 @@ export type SettingsResponse = {
   probe_target?: string;
   skip_cert_verify?: boolean;
   mode?: string;
+  has_listener_password?: boolean;
+  has_multi_port_password?: boolean;
+  has_management_password?: boolean;
   listener?: {
     address?: string;
     port?: number;
     username?: string;
-    password?: string;
+    has_password?: boolean;
   };
   multi_port?: {
     address?: string;
     base_port?: number;
     username?: string;
-    password?: string;
+    has_password?: boolean;
   };
   pool?: {
     mode?: string;
@@ -131,7 +136,7 @@ export type SettingsResponse = {
   };
   management?: {
     listen?: string;
-    password?: string;
+    has_password?: boolean;
     health_check_interval?: string;
     health_check_concurrency?: number;
     initial_check_concurrency?: number;
@@ -168,12 +173,16 @@ export type CoreSettingsForm = {
     port: string;
     username: string;
     password: string;
+    has_password: boolean;
+    clear_password: boolean;
   };
   multi_port: {
     address: string;
     base_port: string;
     username: string;
     password: string;
+    has_password: boolean;
+    clear_password: boolean;
   };
   pool: {
     mode: string;
@@ -185,6 +194,8 @@ export type CoreSettingsForm = {
   management: {
     listen: string;
     password: string;
+    has_password: boolean;
+    clear_password: boolean;
     health_check_interval: string;
     health_check_concurrency: string;
     initial_check_concurrency: string;
@@ -218,6 +229,8 @@ export type UpdateConfig = {
   enabled?: boolean;
   channel?: string;
   check_interval?: string;
+  source?: string;
+  proxy_url?: string;
   repo?: string;
   use_fastest_node?: boolean;
 };
@@ -245,6 +258,7 @@ export type VersionResponse = {
     build_time?: string;
     update_channel?: string;
     update_repo?: string;
+    update_source?: string;
   };
 };
 
