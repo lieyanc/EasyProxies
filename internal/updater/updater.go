@@ -124,23 +124,21 @@ type releaseManifest struct {
 	Commit       string            `json:"commit"`
 	BuildTime    string            `json:"build_time"`
 	Tag          string            `json:"tag"`
-	Assets       map[string]string `json:"assets,omitempty"`
+	Assets       map[string]string `json:"assets"`
 	ReleaseNotes string            `json:"release_notes,omitempty"`
 }
 
 type releaseInfo struct {
-	TagName              string
-	DownloadTag          string
-	Commit               string
-	BuildTime            string
-	Prerelease           bool
-	Body                 string
-	BinaryURL            string
-	ChecksumURL          string
-	ChecksumSigURL       string
-	LegacyChecksumURL    string // TODO(ota-compat): fallback to per-file <bin>.sha256
-	LegacyChecksumSigURL string // TODO(ota-compat): optional signature for legacy checksum
-	ExpectedHash         string
+	TagName        string
+	DownloadTag    string
+	Commit         string
+	BuildTime      string
+	Prerelease     bool
+	Body           string
+	BinaryURL      string
+	ChecksumURL    string
+	ChecksumSigURL string
+	ExpectedHash   string
 }
 
 type proxyRelease struct {
@@ -549,12 +547,7 @@ func (u *Updater) fetchReleaseFromGitHub(ctx context.Context, cfg Config) (*rele
 		return base + "/download/" + url.PathEscape(tag) + "/version.json.sig"
 	})
 	if errors.Is(err, errManifestNotFound) {
-		if cfg.Channel == "stable" {
-			// TODO(ota-compat): older stable releases predate version.json; resolve
-			// latest tag from GitHub's /releases/latest redirect (without REST API).
-			return u.fetchLegacyStableFromGitHubRedirect(ctx, cfg, base)
-		}
-		u.logger.Printf("update: no dev release metadata found for repo %s", cfg.Repo)
+		u.logger.Printf("update: no %s release metadata found for repo %s", cfg.Channel, cfg.Repo)
 		return nil, nil
 	}
 	if err != nil {
@@ -569,67 +562,6 @@ func (u *Updater) fetchReleaseFromGitHub(ctx context.Context, cfg Config) (*rele
 
 	assetBase := base + "/download/" + url.PathEscape(downloadTag) + "/"
 	return u.releaseFromManifest(manifest, cfg.Channel, assetBase, "")
-}
-
-// TODO(ota-compat): remove once all active stable releases ship version.json.
-func (u *Updater) fetchLegacyStableFromGitHubRedirect(ctx context.Context, cfg Config, releasesBase string) (*releaseInfo, error) {
-	latestURL := releasesBase + "/latest"
-	u.logger.Printf("update: version.json returned 404; falling back to legacy release redirect %s", latestURL)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "easy-proxies-ota")
-
-	client, err := u.httpClient(cfg)
-	if err != nil {
-		return nil, err
-	}
-	defer client.CloseIdleConnections()
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil
-	}
-	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("legacy latest release lookup returned status %d", resp.StatusCode)
-	}
-	loc := strings.TrimSpace(resp.Header.Get("Location"))
-	if loc == "" {
-		return nil, fmt.Errorf("legacy latest release redirect missing Location header")
-	}
-	locURL, err := url.Parse(loc)
-	if err != nil {
-		return nil, fmt.Errorf("parse legacy release redirect: %w", err)
-	}
-	const marker = "/releases/tag/"
-	idx := strings.Index(locURL.Path, marker)
-	if idx < 0 {
-		return nil, fmt.Errorf("unexpected legacy release redirect path %q", locURL.Path)
-	}
-	tag := strings.Trim(strings.TrimSpace(locURL.Path[idx+len(marker):]), "/")
-	if _, err := sanitizePathPart(tag); err != nil {
-		return nil, fmt.Errorf("invalid legacy release tag: %w", err)
-	}
-	if !strings.HasPrefix(tag, "v") {
-		return nil, fmt.Errorf("legacy release tag %q is not a stable semver tag", tag)
-	}
-	if _, ok := parseSemver(strings.TrimPrefix(tag, "v")); !ok {
-		return nil, fmt.Errorf("legacy release tag %q is not a valid semver tag", tag)
-	}
-
-	assetBase := releasesBase + "/download/" + url.PathEscape(tag) + "/"
-	return u.legacyReleaseInfo(tag, assetBase, ""), nil
 }
 
 func (u *Updater) fetchReleaseViaProxy(ctx context.Context, cfg Config) (*releaseInfo, error) {
@@ -680,16 +612,6 @@ func (u *Updater) fetchReleaseViaProxy(ctx context.Context, cfg Config) (*releas
 	manifest, err := u.fetchManifest(ctx, cfg, assetBase+"version.json", func(releaseManifest) string {
 		return assetBase + "version.json.sig"
 	})
-	if errors.Is(err, errManifestNotFound) && cfg.Channel == "stable" {
-		// TODO(ota-compat): older stable releases hosted behind proxy lack version.json
-		if strings.HasPrefix(downloadTag, "v") {
-			if _, ok := parseSemver(strings.TrimPrefix(downloadTag, "v")); ok {
-				u.logger.Printf("update: proxy version.json returned 404 for %s; falling back to legacy assets", downloadTag)
-				return u.legacyReleaseInfo(downloadTag, assetBase, meta.Body), nil
-			}
-		}
-		return nil, err
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -702,31 +624,11 @@ func (u *Updater) fetchReleaseViaProxy(ctx context.Context, cfg Config) (*releas
 	return u.releaseFromManifest(manifest, cfg.Channel, assetBase, meta.Body)
 }
 
-// TODO(ota-compat): remove once all active releases include version.json and SHA256SUMS.
-func (u *Updater) legacyReleaseInfo(tag, assetBase, notes string) *releaseInfo {
-	target := u.targetName()
-	return &releaseInfo{
-		TagName:              tag,
-		DownloadTag:          tag,
-		Prerelease:           false,
-		Body:                 notes,
-		BinaryURL:            assetBase + url.PathEscape(target),
-		ChecksumURL:          assetBase + url.PathEscape("SHA256SUMS"),
-		ChecksumSigURL:       assetBase + url.PathEscape("SHA256SUMS.sig"),
-		LegacyChecksumURL:    assetBase + url.PathEscape(target+".sha256"),
-		LegacyChecksumSigURL: assetBase + url.PathEscape(target+".sha256.sig"),
-	}
-}
-
 func (u *Updater) releaseFromManifest(manifest releaseManifest, channel, assetBase, fallbackNotes string) (*releaseInfo, error) {
 	target := u.targetName()
-	var expectedHash string
-	if len(manifest.Assets) > 0 {
-		digest, ok := manifest.Assets[target]
-		if !ok {
-			return nil, fmt.Errorf("manifest does not contain target %q", target)
-		}
-		expectedHash = strings.ToLower(digest)
+	digest, ok := manifest.Assets[target]
+	if !ok {
+		return nil, fmt.Errorf("manifest does not contain target %q", target)
 	}
 
 	notes := fallbackNotes
@@ -735,18 +637,16 @@ func (u *Updater) releaseFromManifest(manifest releaseManifest, channel, assetBa
 	}
 
 	return &releaseInfo{
-		TagName:              manifest.Version,
-		DownloadTag:          manifest.Tag,
-		Commit:               manifest.Commit,
-		BuildTime:            manifest.BuildTime,
-		Prerelease:           channel == "dev",
-		Body:                 notes,
-		BinaryURL:            assetBase + url.PathEscape(target),
-		ChecksumURL:          assetBase + url.PathEscape("SHA256SUMS"),
-		ChecksumSigURL:       assetBase + url.PathEscape("SHA256SUMS.sig"),
-		LegacyChecksumURL:    assetBase + url.PathEscape(target+".sha256"),
-		LegacyChecksumSigURL: assetBase + url.PathEscape(target+".sha256.sig"),
-		ExpectedHash:         expectedHash,
+		TagName:        manifest.Version,
+		DownloadTag:    manifest.Tag,
+		Commit:         manifest.Commit,
+		BuildTime:      manifest.BuildTime,
+		Prerelease:     channel == "dev",
+		Body:           notes,
+		BinaryURL:      assetBase + url.PathEscape(target),
+		ChecksumURL:    assetBase + url.PathEscape("SHA256SUMS"),
+		ChecksumSigURL: assetBase + url.PathEscape("SHA256SUMS.sig"),
+		ExpectedHash:   strings.ToLower(digest),
 	}, nil
 }
 
@@ -785,32 +685,25 @@ func validateManifest(manifest releaseManifest) error {
 		return fmt.Errorf("invalid manifest tag: %w", err)
 	}
 	commit := strings.TrimSpace(manifest.Commit)
-	if len(manifest.Assets) > 0 {
-		if (len(commit) != 40 && len(commit) != 64) || !isHexCommit(commit) {
-			return fmt.Errorf("manifest commit must be a full hexadecimal Git commit")
-		}
-		if len(manifest.Assets) > 64 {
-			return fmt.Errorf("manifest assets exceed maximum entry count")
-		}
-		for name, digest := range manifest.Assets {
-			if _, err := sanitizePathPart(name); err != nil || !strings.HasPrefix(name, "easy-proxies-") {
-				return fmt.Errorf("manifest contains invalid asset name %q", name)
-			}
-			if len(digest) != sha256.Size*2 {
-				return fmt.Errorf("manifest asset %q has invalid sha256 digest length", name)
-			}
-			if _, err := hex.DecodeString(digest); err != nil {
-				return fmt.Errorf("manifest asset %q has invalid sha256 digest: %w", name, err)
-			}
-		}
-	} else {
-		// TODO(ota-compat): legacy dev version.json omitted assets and used 7-char short commit
-		if len(commit) < 7 || len(commit) > 64 || !isHexCommit(commit) {
-			return fmt.Errorf("manifest commit must be a hexadecimal Git commit")
-		}
+	if (len(commit) != 40 && len(commit) != 64) || !isHexCommit(commit) {
+		return fmt.Errorf("manifest commit must be a full hexadecimal Git commit")
 	}
 	if len(manifest.BuildTime) > 128 {
 		return fmt.Errorf("manifest build time is too long")
+	}
+	if len(manifest.Assets) == 0 || len(manifest.Assets) > 64 {
+		return fmt.Errorf("manifest assets must contain between 1 and 64 entries")
+	}
+	for name, digest := range manifest.Assets {
+		if _, err := sanitizePathPart(name); err != nil || !strings.HasPrefix(name, "easy-proxies-") {
+			return fmt.Errorf("manifest contains invalid asset name %q", name)
+		}
+		if len(digest) != sha256.Size*2 {
+			return fmt.Errorf("manifest asset %q has invalid sha256 digest length", name)
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			return fmt.Errorf("manifest asset %q has invalid sha256 digest: %w", name, err)
+		}
 	}
 	return nil
 }
@@ -1115,18 +1008,11 @@ func (u *Updater) download(ctx context.Context, cfg Config, release *releaseInfo
 
 func (u *Updater) fetchAndVerifyExpectedHash(ctx context.Context, cfg Config, release *releaseInfo, target string) (string, error) {
 	checksumBody, err := u.httpGet(ctx, cfg, release.ChecksumURL, maxChecksumSize)
-	sigURL := release.ChecksumSigURL
-	if errors.Is(err, errReleaseNotFound) && release.LegacyChecksumURL != "" {
-		// TODO(ota-compat): older releases ship per-file <bin>.sha256 instead of unified SHA256SUMS
-		u.logger.Printf("update: SHA256SUMS returned 404; falling back to legacy checksum %s", release.LegacyChecksumURL)
-		checksumBody, err = u.httpGet(ctx, cfg, release.LegacyChecksumURL, maxChecksumSize)
-		sigURL = release.LegacyChecksumSigURL
-	}
 	if err != nil {
-		return "", fmt.Errorf("fetch sha256: %w", err)
+		return "", fmt.Errorf("fetch SHA256SUMS: %w", err)
 	}
-	if sigURL != "" {
-		if err := u.verifyOptionalSignature(ctx, cfg, checksumBody, sigURL); err != nil {
+	if release.ChecksumSigURL != "" {
+		if err := u.verifyOptionalSignature(ctx, cfg, checksumBody, release.ChecksumSigURL); err != nil {
 			return "", fmt.Errorf("verify checksum signature: %w", err)
 		}
 	}
@@ -1135,14 +1021,14 @@ func (u *Updater) fetchAndVerifyExpectedHash(ctx context.Context, cfg Config, re
 	if err != nil {
 		return "", err
 	}
-	if release.ExpectedHash != "" && !strings.EqualFold(expectedHash, release.ExpectedHash) {
+	if release.ExpectedHash == "" || !strings.EqualFold(expectedHash, release.ExpectedHash) {
 		return "", fmt.Errorf("checksum for %s does not match manifest", target)
 	}
 	return strings.ToLower(expectedHash), nil
 }
 
-// parseChecksumSums parses unified SHA256SUMS (or single-line legacy .sha256)
-// strictly requiring 64-hex digests, exact bare filenames, and no duplicates.
+// parseChecksumSums parses unified SHA256SUMS strictly requiring 64-hex
+// digests, exact bare filenames, and no duplicate entries.
 func parseChecksumSums(body []byte, target string) (string, error) {
 	seen := make(map[string]struct{})
 	var matched string

@@ -140,12 +140,6 @@ jobs:
           go build -trimpath -tags "$BUILD_TAGS" -ldflags "$ldflags" \
             -o "dist/${bin}" ./cmd/easy-proxies
 
-          # TODO(ota-compat): retain per-file .sha256 during transition so legacy clients can still upgrade
-          (
-            cd dist
-            sha256sum "${bin}" > "${bin}.sha256"
-          )
-
           mkdir -p "dist/${pkg}"
           cp "dist/${bin}" "dist/${pkg}/easy-proxies"
           cp config.example.yaml nodes.example README.md README_ZH.md contrib/systemd/easy-proxies.service "dist/${pkg}/"
@@ -153,21 +147,13 @@ jobs:
           cp nodes.example "dist/${pkg}/nodes.txt"
           tar -C dist -czf "dist/easy-proxies-${{ matrix.target }}.tar.gz" "${pkg}"
 
-          # TODO(ota-compat): retain per-archive .sha256 during transition
-          (
-            cd dist
-            sha256sum "easy-proxies-${{ matrix.target }}.tar.gz" > "easy-proxies-${{ matrix.target }}.tar.gz.sha256"
-          )
-
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
           name: easy-proxies-${{ matrix.target }}
           path: |
             dist/easy-proxies-${{ matrix.target }}
-            dist/easy-proxies-${{ matrix.target }}.sha256
             dist/easy-proxies-${{ matrix.target }}.tar.gz
-            dist/easy-proxies-${{ matrix.target }}.tar.gz.sha256
           if-no-files-found: error
           retention-days: 3
 
@@ -243,15 +229,6 @@ jobs:
             sha256sum --check --status SHA256SUMS
           )
 
-          # TODO(ota-compat): verify legacy per-file .sha256 match unified SHA256SUMS
-          for NAME in "${EXPECTED_ASSETS[@]}"; do
-            [[ -f "release/${NAME}.sha256" ]] || {
-              echo "missing compat checksum file: ${NAME}.sha256" >&2
-              exit 1
-            }
-            (cd release && sha256sum --check --status "${NAME}.sha256")
-          done
-
           ASSETS='{}'
           while read -r DIGEST FILE_NAME EXTRA; do
             [[ -n "${DIGEST:-}" ]] || continue
@@ -305,6 +282,7 @@ jobs:
           git tag -f dev "${GITHUB_SHA}"
           git push --force origin refs/tags/dev
           if gh release view dev --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # Delete any retired assets, old per-file *.sha256 files, and stale .sig files absent from release/.
             PREVIOUS_ASSETS="$(gh release view dev --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
             while IFS= read -r NAME; do
               if [[ -n "$NAME" && ! -f "release/$NAME" ]]; then
@@ -312,7 +290,7 @@ jobs:
               fi
             done <<< "$PREVIOUS_ASSETS"
 
-            # Upload binaries, archives, compat checksums, and SHA256SUMS before updating version.json.
+            # Upload binaries, archives, and SHA256SUMS before updating version.json.
             gh release upload dev release/easy-proxies-* release/SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"
             if [[ -f release/SHA256SUMS.sig ]]; then
               gh release upload dev release/SHA256SUMS.sig --clobber --repo "${GITHUB_REPOSITORY}"
@@ -409,15 +387,6 @@ jobs:
             sha256sum "${EXPECTED_ASSETS[@]}" > SHA256SUMS
             sha256sum --check --status SHA256SUMS
           )
-
-          # TODO(ota-compat): verify legacy per-file .sha256 match unified SHA256SUMS
-          for NAME in "${EXPECTED_ASSETS[@]}"; do
-            [[ -f "release/${NAME}.sha256" ]] || {
-              echo "missing compat checksum file: ${NAME}.sha256" >&2
-              exit 1
-            }
-            (cd release && sha256sum --check --status "${NAME}.sha256")
-          done
 
           ASSETS='{}'
           while read -r DIGEST FILE_NAME EXTRA; do

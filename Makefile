@@ -42,14 +42,13 @@ clean:
 package: build
 	mkdir -p $(BUILD_DIR)
 	cp $(BINARY_NAME) $(BUILD_DIR)/$(OTA_BINARY)
-	(cd $(BUILD_DIR) && sha256sum $(OTA_BINARY) > $(OTA_BINARY).sha256)
 	rm -rf $(BUILD_DIR)/package
 	mkdir -p $(BUILD_DIR)/package/easy-proxies-$(VERSION)-$(TARGET)
 	cp $(BINARY_NAME) config.example.yaml nodes.example README.md README_ZH.md contrib/systemd/easy-proxies.service $(BUILD_DIR)/package/easy-proxies-$(VERSION)-$(TARGET)/
 	cp config.example.yaml $(BUILD_DIR)/package/easy-proxies-$(VERSION)-$(TARGET)/config.yaml
 	cp nodes.example $(BUILD_DIR)/package/easy-proxies-$(VERSION)-$(TARGET)/nodes.txt
 	tar -C $(BUILD_DIR)/package -czf $(BUILD_DIR)/easy-proxies-$(TARGET).tar.gz easy-proxies-$(VERSION)-$(TARGET)
-	(cd $(BUILD_DIR) && sha256sum easy-proxies-$(TARGET).tar.gz > easy-proxies-$(TARGET).tar.gz.sha256)
+	(cd $(BUILD_DIR) && sha256sum $(OTA_BINARY) easy-proxies-$(TARGET).tar.gz > SHA256SUMS)
 	rm -rf $(BUILD_DIR)/package
 
 install: build

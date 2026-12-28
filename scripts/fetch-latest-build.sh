@@ -105,7 +105,6 @@ fi
 [[ -n "$tag" ]] || fail "no matching release found for repo: $repo"
 
 bin_name="easy-proxies-${target}"
-sha_name="${bin_name}.sha256"
 run_dir="$(pwd)/.bin/downloads/${target}/${tag}"
 mkdir -p "$run_dir"
 
@@ -118,20 +117,14 @@ echo "dir:     $run_dir"
 gh release download "$tag" \
   --repo "$repo" \
   --pattern "$bin_name" \
+  --pattern "SHA256SUMS" \
   --dir "$run_dir" \
   --clobber
 
 cd "$run_dir"
 
-expected=""
-if gh release download "$tag" --repo "$repo" --pattern "SHA256SUMS" --dir "$run_dir" --clobber 2>/dev/null; then
-  expected="$(awk -v target="$bin_name" '{ name=$2; sub(/^\*/, "", name); if (name == target) { print tolower($1); exit } }' SHA256SUMS)"
-else
-  # TODO(ota-compat): fallback to legacy per-file .sha256 for older releases
-  gh release download "$tag" --repo "$repo" --pattern "$sha_name" --dir "$run_dir" --clobber
-  expected="$(grep -Eo '[0-9a-fA-F]{64}' "$sha_name" | head -n1 | tr 'A-F' 'a-f')"
-fi
-[[ -n "$expected" ]] || fail "unable to resolve sha256 checksum for $bin_name"
+expected="$(awk -v target="$bin_name" '{ name=$2; sub(/^\*/, "", name); if (name == target) { print tolower($1); exit } }' SHA256SUMS)"
+[[ -n "$expected" ]] || fail "unable to resolve sha256 checksum for $bin_name in SHA256SUMS"
 
 if command -v sha256sum >/dev/null 2>&1; then
   actual="$(sha256sum "$bin_name" | awk '{print $1}')"

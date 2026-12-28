@@ -73,7 +73,7 @@ func TestCheckOnlyStableViaDirectManifest(t *testing.T) {
 	}
 }
 
-func TestCheckOnlyStableCompatFallbackToRedirectAndLegacyChecksum(t *testing.T) {
+func TestStrictManifestAndUnifiedSHA256SUMSRequired(t *testing.T) {
 	originalVersion := version.Version
 	defer func() { version.Version = originalVersion }()
 	version.Version = "v1.0.0"
@@ -86,52 +86,70 @@ func TestCheckOnlyStableCompatFallbackToRedirectAndLegacyChecksum(t *testing.T) 
 		RestartHooks{},
 	)
 	target := u.targetName()
-	binary := []byte("legacy stable binary")
-	sum := fmt.Sprintf("%x", sha256.Sum256(binary))
+	digest := strings.Repeat("e", 64)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/owner/repo/releases/latest/download/version.json":
-			http.NotFound(w, r)
-		case "/owner/repo/releases/latest":
-			http.Redirect(w, r, "/owner/repo/releases/tag/v1.5.0", http.StatusFound)
-		case "/owner/repo/releases/download/v1.5.0/SHA256SUMS":
-			http.NotFound(w, r)
-		case "/owner/repo/releases/download/v1.5.0/" + target + ".sha256":
-			_, _ = w.Write([]byte(sum + "  " + target + "\n"))
-		case "/owner/repo/releases/download/v1.5.0/" + target + ".sha256.sig":
-			http.NotFound(w, r)
-		case "/owner/repo/releases/download/v1.5.0/" + target:
-			_, _ = w.Write(binary)
-		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
+	// 1. Missing version.json on stable returns no update (no /releases/latest redirect fallback).
+	noManifestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/owner/repo/releases/latest/download/version.json" {
+			t.Fatalf("unexpected fallback path requested: %s", r.URL.Path)
 		}
+		http.NotFound(w, r)
 	}))
-	defer server.Close()
-	withGitHubBaseURL(t, server.URL)
+	defer noManifestSrv.Close()
+	withGitHubBaseURL(t, noManifestSrv.URL)
 
 	res, err := u.CheckOnly(context.Background())
 	if err != nil {
-		t.Fatalf("CheckOnly compat fallback failed: %v", err)
+		t.Fatalf("CheckOnly on 404 version.json returned error: %v", err)
 	}
-	if !res.HasUpdate || res.LatestVersion != "v1.5.0" {
-		t.Fatalf("unexpected check result: %+v", res)
+	if res.HasUpdate {
+		t.Fatalf("expected HasUpdate=false when version.json is missing, got %+v", res)
 	}
+
+	// 2. Missing SHA256SUMS must fail download without falling back to <bin>.sha256.
+	noSumsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/owner/repo/releases/latest/download/version.json":
+			_ = json.NewEncoder(w).Encode(releaseManifest{
+				Version:   "v1.5.0",
+				Commit:    testCommitFull,
+				BuildTime: "2026-12-28T00:00:00Z",
+				Tag:       "v1.5.0",
+				Assets:    map[string]string{target: digest},
+			})
+		case "/owner/repo/releases/download/v1.5.0/version.json.sig":
+			http.NotFound(w, r)
+		case "/owner/repo/releases/download/v1.5.0/SHA256SUMS":
+			http.NotFound(w, r)
+		default:
+			t.Fatalf("unexpected fallback path requested: %s", r.URL.Path)
+		}
+	}))
+	defer noSumsSrv.Close()
+	withGitHubBaseURL(t, noSumsSrv.URL)
 
 	release, hasUpdate, err := u.checkForUpdate(context.Background(), normalizeConfig(u.cfg()))
 	if err != nil || !hasUpdate || release == nil {
 		t.Fatalf("checkForUpdate failed: release=%+v hasUpdate=%v err=%v", release, hasUpdate, err)
 	}
-	path, gotHash, err := u.download(context.Background(), normalizeConfig(u.cfg()), release)
-	if err != nil {
-		t.Fatalf("download with legacy checksum fallback failed: %v", err)
+	if _, _, err := u.download(context.Background(), normalizeConfig(u.cfg()), release); err == nil {
+		t.Fatal("expected download to fail when SHA256SUMS is missing")
 	}
-	if gotHash != sum {
-		t.Fatalf("verified hash = %q, want %q", gotHash, sum)
+
+	// 3. Manifest without assets or with short commit must be rejected strictly.
+	if err := validateManifest(releaseManifest{
+		Version: "dev-0042-20261228-bbbbbbb",
+		Commit:  "bbbbbbb",
+		Tag:     "dev",
+	}); err == nil {
+		t.Fatal("expected short-commit manifest without assets to be rejected")
 	}
-	gotBytes, err := os.ReadFile(path)
-	if err != nil || string(gotBytes) != string(binary) {
-		t.Fatalf("downloaded binary mismatch: %v", err)
+	if err := validateManifest(releaseManifest{
+		Version: "dev-0042-20261228-bbbbbbb",
+		Commit:  testCommitFull,
+		Tag:     "dev",
+	}); err == nil {
+		t.Fatal("expected manifest with empty assets to be rejected")
 	}
 }
 
